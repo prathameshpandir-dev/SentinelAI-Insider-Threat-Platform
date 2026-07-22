@@ -9,125 +9,158 @@ def get_event_severity(deductions):
     if not deductions:
         return "Low"
     max_ded = sum(d[1] for d in deductions)
-    if max_ded >= 15:
+    if max_ded >= 25:
         return "Critical"
-    elif max_ded >= 8:
+    elif max_ded >= 15:
         return "High"
-    elif max_ded >= 4:
+    elif max_ded >= 8:
         return "Medium"
     else:
         return "Low"
 
 def format_event_description(etype, details, is_anomaly):
     if etype == "logon":
-        loc = details.get("location", "Unknown Location")
-        dev = details.get("device_id", "Unknown Device")
+        loc = details.get("location", "HQ Corporate Network")
+        dev = details.get("device_id", "Workstation")
+        is_after = details.get("is_after_hours")
+        is_known = details.get("is_known_device", True)
+        
         if is_anomaly:
             reasons = []
-            if details.get("is_after_hours"):
-                reasons.append("after-hours")
-            if not details.get("is_known_device"):
-                reasons.append("unknown device")
-            return f"Suspicious login from {loc} ({', '.join(reasons)}) using {dev}"
-        return f"Routine login from {loc} using {dev}"
+            if is_after:
+                reasons.append("after working hours")
+            if not is_known or "unknown" in str(loc).lower():
+                reasons.append("unrecognized device")
+            reason_str = f" ({', '.join(reasons)})" if reasons else ""
+            return f"Logged in {reason_str} on {dev} from {loc}"
+        return f"Standard user login on {dev}"
 
     elif etype == "file":
-        name = details.get("file_name", "unknown_file")
+        name = details.get("file_name", "document.doc")
         size = details.get("file_size_mb", 0.0)
-        sens = details.get("file_sensitivity", "Public")
+        sens = details.get("file_sensitivity", "Internal")
         action = details.get("action", "Read")
+        
         if is_anomaly:
-            return f"Unauthorized access: {action} {sens} file '{name}' ({size} MB)"
-        return f"Accessed file '{name}' ({size} MB)"
+            if action in ["Copy", "Write", "Exfiltrate"]:
+                return f"Copied {sens} file '{name}' ({size} MB) to external directory"
+            elif action in ["Delete", "Wipe"]:
+                return f"Deleted {sens} file '{name}' ({size} MB)"
+            return f"Accessed {sens} confidential file '{name}' ({size} MB)"
+        return f"Accessed routine file '{name}' ({size} MB)"
 
     elif etype == "device":
-        act = details.get("action", "Action")
+        act = str(details.get("action", "Connect"))
         size = details.get("data_transferred_mb", 0.0)
-        if is_anomaly:
-            return f"Suspicious USB transfer: {act} with massive payload ({size} MB)"
-        return f"USB device connected/operated ({size} MB)"
+        dev = details.get("device_type", "USB Drive")
+        
+        if "unplug" in act.lower() or "disconnect" in act.lower():
+            return f"USB Device Removed from workstation"
+        elif is_anomaly or size > 0:
+            return f"USB Device Inserted - Transferred {size} MB to removable media"
+        return f"USB Device Inserted"
 
     elif etype == "http":
         cat = details.get("url_category", "General")
-        dom = details.get("domain", "unknown.com")
+        dom = details.get("domain", "web.com")
         if is_anomaly:
-            return f"High-risk web access: Visited {dom} (Category: {cat})"
-        return f"Browsed web: {dom} (Category: {cat})"
+            return f"Visited restricted website: {dom} ({cat})"
+        return f"Browsed web: {dom} ({cat})"
 
     elif etype == "email":
-        domain = details.get("recipient_domain", "external.com")
+        domain = details.get("recipient_domain", "dtaa.com")
         has_att = details.get("has_attachment")
         size = details.get("attachment_size_mb", 0.0)
         att_str = f" with attachment ({size} MB)" if has_att else ""
         if is_anomaly:
-            return f"Potential data leak: Email sent to {domain}{att_str}"
-        return f"Email sent to {domain}{att_str}"
+            return f"Sent external email to {domain}{att_str}"
+        return f"Sent internal email to {domain}{att_str}"
 
     elif etype == "privilege":
         prev = details.get("previous_access_level", "User")
         new = details.get("new_access_level", "Admin")
         by = details.get("approved_by", "SYSTEM")
         if is_anomaly:
-            return f"CRITICAL: Unauthorized privilege escalation from {prev} to {new} (Approved by: {by})"
-        return f"Role escalation from {prev} to {new} (Approved by: {by})"
+            return f"CRITICAL: Role escalated from {prev} to {new} (Approved by: {by})"
+        return f"Role change from {prev} to {new} (Approved by: {by})"
+
+    elif etype == "jit_access":
+        act = details.get("action", "Access Request")
+        res = details.get("resource", "Sensitive Resource")
+        st = details.get("status", "")
+        reason = details.get("reason", "")
+        if st == "revoked" or is_anomaly:
+            return f"JIT PAM {act}: {res} ({reason or 'Emergency Kill-Switch Triggered'})"
+        return f"JIT PAM {act}: {res} ({st.upper()})"
         
     return f"Security activity: {etype.capitalize()}"
 
+def parse_ts(ts):
+    if isinstance(ts, datetime):
+        return ts
+    if isinstance(ts, str):
+        for fmt in ["%Y-%m-%d %H:%M:%S", "%m/%d/%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]:
+            try:
+                return datetime.strptime(ts, fmt)
+            except ValueError:
+                pass
+        try:
+            return datetime.fromisoformat(ts)
+        except ValueError:
+            pass
+    return datetime.now()
+
 def get_employee_timeline(db, employee_id):
     """
-    Returns a sorted, collapsed, and grouped list of timeline entries for the investigator dashboard.
+    Returns a sorted, deduplicated, and unified timeline for the investigator dashboard.
     """
     raw_events = list(db.events.find({"employee_id": employee_id}).sort("timestamp", 1))
     
     timeline = []
-    current_group = []
+    seen_keys = set()
     
     for event in raw_events:
         etype = event["type"]
-        ts = event["timestamp"]
+        ts = parse_ts(event.get("timestamp"))
+        event["timestamp"] = ts
         details = event.get("details", {})
         
         # Check if event is anomalous
         deductions = evaluate_event_deduction(event)
         is_anomaly = len(deductions) > 0
-        
-        if is_anomaly:
-            # Flush any pending routine group before adding this anomaly
-            if current_group:
-                timeline.append(flush_routine_group(current_group))
-                current_group = []
-                
-            timeline.append({
-                "event_id": event["event_id"],
-                "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
-                "type": etype,
-                "description": format_event_description(etype, details, is_anomaly=True),
-                "severity": get_event_severity(deductions),
-                "is_anomaly": True,
-                "collapsed": False,
-                "count": 1
-            })
-        else:
-            # Check if we can group this routine event with previous ones
-            if current_group:
-                prev_event = current_group[-1]
-                prev_date = prev_event["timestamp"].date()
-                curr_date = ts.date()
-                
-                # Group if same type on the same calendar day
-                if prev_event["type"] == etype and prev_date == curr_date:
-                    current_group.append(event)
-                else:
-                    timeline.append(flush_routine_group(current_group))
-                    current_group = [event]
-            else:
-                current_group = [event]
-                
-    # Flush any remaining group
-    if current_group:
-        timeline.append(flush_routine_group(current_group))
-        
-    # Re-sort chronologically by timestamp (flush_routine_group uses the latest timestamp in the group)
+        desc = format_event_description(etype, details, is_anomaly)
+        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S")
+
+        # Deduplication key based on timestamp, event type, and description
+        dedup_key = f"{ts_str}_{etype}_{desc}"
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        # Skip zero-byte disconnect logs if an insertion anomaly was logged at the exact same minute
+        if etype == "device" and not is_anomaly and details.get("data_transferred_mb", 0.0) == 0.0:
+            # Check if any USB anomaly exists within 1 minute
+            has_nearby_usb_anomaly = any(
+                e["type"] == "device" and e.get("details", {}).get("data_transferred_mb", 0.0) > 0
+                and abs((parse_ts(e.get("timestamp")) - ts).total_seconds()) < 60
+                for e in raw_events
+            )
+            if has_nearby_usb_anomaly:
+                continue
+
+        timeline.append({
+            "event_id": event.get("event_id", f"EVT-{len(timeline)}"),
+            "timestamp": ts_str,
+            "type": etype,
+            "source_dataset": event.get("source_dataset", f"{etype}.csv"),
+            "description": desc,
+            "severity": get_event_severity(deductions),
+            "is_anomaly": is_anomaly,
+            "collapsed": False,
+            "count": 1
+        })
+
+    # Sort chronologically by timestamp
     timeline.sort(key=lambda x: x["timestamp"])
     return timeline
 
@@ -138,11 +171,12 @@ def flush_routine_group(group):
     last_event = group[-1]
     etype = last_event["type"]
     count = len(group)
+    last_ts = parse_ts(last_event["timestamp"])
     
     if count == 1:
         return {
             "event_id": last_event["event_id"],
-            "timestamp": last_event["timestamp"].strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
             "type": etype,
             "description": format_event_description(etype, last_event.get("details", {}), is_anomaly=False),
             "severity": "Low",
@@ -176,7 +210,7 @@ def flush_routine_group(group):
 
     return {
         "event_id": last_event["event_id"],
-        "timestamp": last_event["timestamp"].strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": last_ts.strftime("%Y-%m-%d %H:%M:%S"),
         "type": etype,
         "description": description,
         "severity": "Low",

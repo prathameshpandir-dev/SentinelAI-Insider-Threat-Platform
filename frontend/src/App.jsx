@@ -2,10 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   Shield, ShieldAlert, ShieldCheck, Search, Users, User, Clock, 
   AlertTriangle, FileText, HardDrive, Mail, Globe, Key, Terminal, 
-  RefreshCw, Send, Brain, ChevronRight, Activity, Cpu, AlertCircle, Info, LogOut
+  RefreshCw, Send, Brain, ChevronRight, Activity, Cpu, AlertCircle, Info, LogOut, Sun, Moon
 } from 'lucide-react';
 import { Chart } from 'chart.js/auto';
 import LoginPage from './components/LoginPage';
+import JitPamDashboard from './components/JitPamDashboard';
 import { auth, signOut, onAuthStateChanged, isFirebaseConfigured } from './firebase';
 
 const API_BASE = 'http://localhost:5000/api';
@@ -14,6 +15,20 @@ export default function App() {
   // Authentication State
   const [authUser, setAuthUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+
+  // Theme State ('dark' | 'light')
+  const [theme, setTheme] = useState(() => {
+    return localStorage.getItem('garuda_theme') || 'dark';
+  });
+
+  const toggleTheme = () => {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    localStorage.setItem('garuda_theme', nextTheme);
+  };
+
+  // Navigation Tab State ('threat_console' | 'jit_pam')
+  const [activeTab, setActiveTab] = useState('threat_console');
 
   // Application State
   const [employees, setEmployees] = useState([]);
@@ -25,7 +40,8 @@ export default function App() {
   
   // Interactive Controls state
   const [search, setSearch] = useState('');
-  const [deptFilter, setDeptFilter] = useState('All');
+  const [deptFilter, setDeptFilter] = useState('All Units');
+  const [departmentsList, setDepartmentsList] = useState(['All Units']);
   const [selectedScenario, setSelectedScenario] = useState('usb_theft');
   const [simulating, setSimulating] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -43,6 +59,14 @@ export default function App() {
   // Loading & Error States
   const [loadingEmployees, setLoadingEmployees] = useState(true);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
+
+  const cleanDept = (deptStr) => {
+    if (!deptStr) return '';
+    if (deptStr.includes(' - ')) {
+      return deptStr.split(' - ')[1].trim();
+    }
+    return deptStr.trim();
+  };
 
   const chartRef = useRef(null);
   const chartInstance = useRef(null);
@@ -92,10 +116,18 @@ export default function App() {
   useEffect(() => {
     if (authUser) {
       fetchHealth();
+      fetchDepartments();
       fetchEmployees();
       fetchAlerts();
     }
   }, [authUser]);
+
+  // Auto select first matching employee if currently selected employee is filtered out
+  useEffect(() => {
+    if (filteredEmployees.length > 0 && (!selectedEmp || !filteredEmployees.some(e => e.employee_id === selectedEmp.employee_id))) {
+      setSelectedEmp(filteredEmployees[0]);
+    }
+  }, [deptFilter, search]);
 
   // Fetch employee details when selection changes
   useEffect(() => {
@@ -143,10 +175,10 @@ export default function App() {
           plugins: {
             legend: { display: false },
             tooltip: {
-              backgroundColor: '#121826',
-              titleColor: '#94A3B8',
-              bodyColor: '#F3F4F6',
-              borderColor: '#1F293D',
+              backgroundColor: theme === 'light' ? '#FFFFFF' : '#121826',
+              titleColor: theme === 'light' ? '#0F172A' : '#94A3B8',
+              bodyColor: theme === 'light' ? '#1E293B' : '#F3F4F6',
+              borderColor: theme === 'light' ? '#E2E8F0' : '#1F293D',
               borderWidth: 1,
               callbacks: {
                 label: function(context) {
@@ -159,20 +191,20 @@ export default function App() {
           },
           scales: {
             x: {
-              grid: { color: 'rgba(31, 41, 61, 0.2)' },
-              ticks: { color: '#64748B', font: { size: 10 } }
+              grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
+              ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
             },
             y: {
               min: 0,
               max: 100,
-              grid: { color: 'rgba(31, 41, 61, 0.2)' },
-              ticks: { color: '#64748B', font: { size: 10 } }
+              grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
+              ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
             }
           }
         }
       });
     }
-  }, [scoreHistory]);
+  }, [scoreHistory, theme]);
 
   // API Call Implementations
   const fetchHealth = async () => {
@@ -182,6 +214,19 @@ export default function App() {
       setHealth(data);
     } catch (e) {
       console.error('Health check failed', e);
+    }
+  };
+
+  const fetchDepartments = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/departments`);
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        const cleaned = Array.from(new Set(data.map(item => cleanDept(item))));
+        setDepartmentsList(cleaned);
+      }
+    } catch (e) {
+      console.error('Error fetching departments', e);
     }
   };
 
@@ -244,6 +289,21 @@ export default function App() {
     } catch (e) {
       setAiReport('Failed to generate AI investigation narrative.');
       console.error('Error generating explanation', e);
+    } finally {
+      setLoadingReport(false);
+    }
+  };
+
+  const fetchEmployeeInvestigation = async (empId) => {
+    setLoadingReport(true);
+    setAiReport('');
+    try {
+      const res = await fetch(`${API_BASE}/employees/${empId}/investigation`);
+      const data = await res.json();
+      setAiReport(data.report);
+    } catch (e) {
+      setAiReport('Failed to generate CERT Release 4.2 evidence-based investigation report.');
+      console.error('Error generating employee investigation', e);
     } finally {
       setLoadingReport(false);
     }
@@ -363,7 +423,11 @@ export default function App() {
   const filteredEmployees = employees.filter(emp => {
     const matchesSearch = emp.full_name.toLowerCase().includes(search.toLowerCase()) || 
                           emp.employee_id.toLowerCase().includes(search.toLowerCase());
-    const matchesDept = deptFilter === 'All' || emp.department === deptFilter;
+    const matchesDept = deptFilter === 'All' || deptFilter === 'All Units' || 
+                        emp.department === deptFilter || emp.functional_unit === deptFilter || emp.business_unit === deptFilter ||
+                        (emp.department && emp.department.endsWith(` - ${deptFilter}`)) ||
+                        (emp.functional_unit && emp.functional_unit.endsWith(` - ${deptFilter}`)) ||
+                        (emp.business_unit && emp.business_unit.endsWith(` - ${deptFilter}`));
     return matchesSearch && matchesDept;
   });
 
@@ -377,11 +441,11 @@ export default function App() {
   }
 
   if (!authUser) {
-    return <LoginPage onLoginSuccess={(userProfile) => setAuthUser(userProfile)} />;
+    return <LoginPage theme={theme} onToggleTheme={toggleTheme} onLoginSuccess={(userProfile) => setAuthUser(userProfile)} />;
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-dark-bg text-gray-200">
+    <div className={`flex h-screen w-screen overflow-hidden ${theme === 'light' ? 'light-theme bg-slate-50 text-slate-900' : 'dark-theme bg-dark-bg text-gray-200'}`}>
       
       {/* Sidebar: Identity panel */}
       <aside className="w-80 flex flex-col border-r border-dark-border bg-dark-card/50">
@@ -411,29 +475,47 @@ export default function App() {
         </div>
 
         {/* Filters */}
-        <div className="p-4 flex flex-col gap-3">
+        <div className="p-4 flex flex-col gap-3 border-b border-dark-border/40">
           <div className="relative">
             <Search className="absolute left-3 top-2.5 w-4 h-4 text-gray-500" />
             <input 
               type="text" 
               placeholder="Search employee id or name..."
-              className="w-full pl-9 pr-4 py-2 text-sm bg-dark-bg border border-dark-border rounded-md text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500"
+              className="w-full pl-9 pr-8 py-2 text-sm bg-dark-bg border border-dark-border rounded-md text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500"
               value={search}
               onChange={e => setSearch(e.target.value)}
             />
+            {search && (
+              <button 
+                onClick={() => setSearch('')}
+                className="absolute right-2.5 top-2.5 text-xs text-gray-500 hover:text-gray-300"
+              >
+                ✕
+              </button>
+            )}
           </div>
           
           <select
-            className="w-full py-2 px-3 text-sm bg-dark-bg border border-dark-border rounded-md text-gray-400 focus:outline-none focus:border-blue-500"
+            className="w-full py-2 px-3 text-sm bg-dark-bg border border-dark-border rounded-md text-gray-300 focus:outline-none focus:border-blue-500 cursor-pointer"
             value={deptFilter}
             onChange={e => setDeptFilter(e.target.value)}
           >
-            <option value="All">All Departments</option>
-            <option value="Engineering">Engineering</option>
-            <option value="HR">HR</option>
-            <option value="Finance">Finance</option>
-            <option value="Sales">Sales</option>
+            {departmentsList.map((unit, idx) => (
+              <option key={idx} value={unit}>{unit}</option>
+            ))}
           </select>
+
+          {/* Clear Filter */}
+          {(deptFilter !== 'All Units' || search !== '') && (
+            <div className="flex justify-end text-[11px] px-1">
+              <button 
+                onClick={() => { setDeptFilter('All Units'); setSearch(''); }}
+                className="text-blue-400 hover:underline font-medium cursor-pointer"
+              >
+                Reset Filters
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Employee List container */}
@@ -497,9 +579,30 @@ export default function App() {
         
         {/* Top Header controls */}
         <header className="p-4 border-b border-dark-border bg-dark-card/30 flex justify-between items-center">
-          <div className="flex items-center gap-2">
-            <Activity className="w-5 h-5 text-blue-500" />
-            <span className="font-semibold text-white tracking-wide">Threat Analysis Console</span>
+          <div className="flex items-center gap-1 bg-dark-bg/80 p-1 rounded-lg border border-dark-border">
+            <button
+              onClick={() => setActiveTab('threat_console')}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer ${
+                activeTab === 'threat_console' 
+                  ? 'bg-blue-600 text-white shadow-md' 
+                  : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5" />
+              Threat Analysis Console
+            </button>
+
+            <button
+              onClick={() => setActiveTab('jit_pam')}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer ${
+                activeTab === 'jit_pam' 
+                  ? 'bg-blue-600 text-white shadow-md' 
+                  : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+              }`}
+            >
+              <Key className="w-3.5 h-3.5" />
+              Privileged Access (JIT PAM)
+            </button>
           </div>
 
           <div className="flex items-center gap-3">
@@ -516,14 +619,26 @@ export default function App() {
               </div>
             )}
 
+            {/* Day / Night Mode Toggle Button */}
             <button
-              onClick={handleResetDemo}
-              disabled={resetting}
-              className="flex items-center gap-2 text-xs font-semibold py-2 px-3 border border-dark-border hover:bg-dark-hover hover:text-white rounded-md transition-all cursor-pointer text-gray-400 disabled:opacity-50"
+              onClick={toggleTheme}
+              title={theme === 'dark' ? 'Switch to Day Mode (Light)' : 'Switch to Night Mode (Dark)'}
+              className="flex items-center gap-1.5 text-xs font-semibold py-2 px-3 border border-dark-border hover:bg-dark-hover rounded-md transition-all cursor-pointer text-gray-300"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />
-              Reset Demo State
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Day Mode</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>Night Mode</span>
+                </>
+              )}
             </button>
+
+
 
             {/* Logout Action Button */}
             <button
@@ -537,8 +652,12 @@ export default function App() {
           </div>
         </header>
 
-        {/* Layout split pane */}
-        <div className="flex-1 flex overflow-hidden">
+        {/* Console Tab Content Split */}
+        {activeTab === 'jit_pam' ? (
+          <JitPamDashboard currentUser={authUser} employees={employees} />
+        ) : (
+          /* Layout split pane for Threat Analysis */
+          <div className="flex-1 flex overflow-hidden">
           
           {/* Left panel: Deep Dive employee info */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
@@ -546,31 +665,79 @@ export default function App() {
             {selectedEmp ? (
               <>
                 {/* Employee Info Header */}
-                <div className="glass p-6 rounded-xl flex items-center justify-between glow-card">
-                  <div className="flex items-center gap-5">
-                    <div className="w-14 h-14 bg-dark-hover border border-dark-border rounded-xl flex items-center justify-center text-blue-500">
-                      <User className="w-7 h-7" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2.5">
-                        <h2 className="text-2xl font-bold text-white leading-tight">{selectedEmp.full_name}</h2>
-                        {selectedEmp.is_privileged_user && (
-                          <span className="flex items-center gap-1 text-[9px] font-bold text-rose-400 border border-rose-500/30 bg-rose-500/5 px-2 py-0.5 rounded-full uppercase tracking-wider">
-                            <ShieldAlert className="w-2.5 h-2.5 text-rose-400 animate-pulse" />
-                            Privileged
-                          </span>
-                        )}
+                <div className="glass p-6 rounded-xl flex flex-col gap-4 glow-card">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-5">
+                      <div className="w-14 h-14 bg-dark-hover border border-dark-border rounded-xl flex items-center justify-center text-blue-500 font-mono font-bold text-lg">
+                        {selectedEmp.employee_id.slice(0, 3)}
                       </div>
-                      <p className="text-sm text-gray-400 font-medium">{selectedEmp.role} &middot; <span className="text-gray-500">{selectedEmp.department} &middot; {selectedEmp.office_location}</span></p>
+                      <div>
+                        <div className="flex items-center gap-2.5">
+                          <h2 className="text-2xl font-bold text-white leading-tight">{selectedEmp.full_name}</h2>
+                          <span className="text-xs bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded font-mono font-semibold">
+                            {selectedEmp.employee_id}
+                          </span>
+                          {selectedEmp.is_privileged_user && (
+                            <span className="flex items-center gap-1 text-[9px] font-bold text-rose-400 border border-rose-500/30 bg-rose-500/5 px-2 py-0.5 rounded-full uppercase tracking-wider">
+                              <ShieldAlert className="w-2.5 h-2.5 text-rose-400 animate-pulse" />
+                              Privileged
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-sm text-gray-400 font-medium mt-1">
+                          {selectedEmp.role} &middot; <span className="text-gray-300 font-semibold">{cleanDept(selectedEmp.functional_unit || selectedEmp.department)}</span> &middot; <span className="text-gray-500">Supervisor: {selectedEmp.supervisor || 'Executive Management'}</span>
+                        </p>
+                      </div>
+                    </div>
+                    
+                    {/* Trust score badge & AI Investigation trigger */}
+                    <div className="flex items-center gap-4">
+                      <button
+                        onClick={() => fetchEmployeeInvestigation(selectedEmp.employee_id)}
+                        className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md cursor-pointer"
+                      >
+                        <FileText className="w-4 h-4" />
+                        AI Investigation Report
+                      </button>
+
+                      <div className="flex flex-col items-center">
+                        <div className={`w-14 h-14 rounded-full border-2 flex items-center justify-center font-mono font-bold text-xl ${getScoreColorClass(selectedEmp.current_score)}`}>
+                          {selectedEmp.current_score}
+                        </div>
+                        <span className="text-[10px] text-gray-500 uppercase tracking-widest mt-1 font-bold">Trust Index</span>
+                      </div>
                     </div>
                   </div>
-                  
-                  {/* Circular trust badge */}
-                  <div className="flex flex-col items-center">
-                    <div className={`w-14 h-14 rounded-full border-2 flex items-center justify-center font-mono font-bold text-xl ${getScoreColorClass(selectedEmp.current_score)}`}>
-                      {selectedEmp.current_score}
+
+                  {/* Psychometrics & Explainable Score Factors */}
+                  <div className="grid grid-cols-12 gap-4 pt-3 border-t border-dark-border/40">
+                    {/* Big Five Traits */}
+                    <div className="col-span-5 bg-dark-bg/60 p-3 rounded-lg border border-dark-border/40 flex flex-col gap-1.5">
+                      <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Big Five Psychometrics (CERT 4.2)</span>
+                      <div className="flex items-center gap-2 text-xs font-mono font-semibold text-gray-300">
+                        <span className="bg-blue-500/10 text-blue-400 px-1.5 py-0.5 rounded" title="Openness">O: {selectedEmp.psychometrics?.O || 30}</span>
+                        <span className="bg-emerald-500/10 text-emerald-400 px-1.5 py-0.5 rounded" title="Conscientiousness">C: {selectedEmp.psychometrics?.C || 30}</span>
+                        <span className="bg-purple-500/10 text-purple-400 px-1.5 py-0.5 rounded" title="Extraversion">E: {selectedEmp.psychometrics?.E || 30}</span>
+                        <span className="bg-amber-500/10 text-amber-400 px-1.5 py-0.5 rounded" title="Agreeableness">A: {selectedEmp.psychometrics?.A || 30}</span>
+                        <span className="bg-rose-500/10 text-rose-400 px-1.5 py-0.5 rounded" title="Neuroticism">N: {selectedEmp.psychometrics?.N || 30}</span>
+                      </div>
                     </div>
-                    <span className="text-[10px] text-gray-500 uppercase tracking-widest mt-1.5 font-bold">Trust Index</span>
+
+                    {/* Deterministic Score Reasons */}
+                    <div className="col-span-7 bg-dark-bg/60 p-3 rounded-lg border border-dark-border/40 flex flex-col gap-1">
+                      <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Score Assignment Factors (Explainable)</span>
+                      <div className="text-xs text-gray-300 flex flex-wrap gap-1.5">
+                        {selectedEmp.score_reasons && selectedEmp.score_reasons.length > 0 ? (
+                          selectedEmp.score_reasons.map((r, i) => (
+                            <span key={i} className="bg-dark-card border border-dark-border/60 text-gray-300 px-2 py-0.5 rounded text-[11px]">
+                              {r}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-emerald-400 font-semibold text-[11px]">Clean behavioral baseline (100/100)</span>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -653,7 +820,12 @@ export default function App() {
                                 <span className={`font-semibold ${isAnom ? 'text-white' : 'text-gray-300'}`}>
                                   {entry.description}
                                 </span>
-                                <span className="text-[10px] text-gray-500 font-mono whitespace-nowrap">{entry.timestamp}</span>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[10px] bg-dark-bg/60 text-blue-400 px-1.5 py-0.5 rounded font-mono border border-dark-border/40">
+                                    {entry.source_dataset || `${entry.type}.csv`}
+                                  </span>
+                                  <span className="text-[10px] text-gray-500 font-mono whitespace-nowrap">{entry.timestamp}</span>
+                                </div>
                               </div>
                               
                               {isAnom && (
@@ -698,30 +870,6 @@ export default function App() {
               
               {/* Top half: Investigation documentation report */}
               <div className="flex-1 overflow-y-auto p-5 border-b border-dark-border space-y-4">
-                <div className="flex justify-between items-center">
-                  <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1">
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
-                    Recent Incidents
-                  </span>
-                  
-                  {alerts.length > 0 && (
-                    <select
-                      className="text-xs bg-dark-bg border border-dark-border rounded px-2 py-1 text-gray-300"
-                      value={selectedAlert?.alert_id || ''}
-                      onChange={e => {
-                        const sel = alerts.find(a => a.alert_id === e.target.value);
-                        setSelectedAlert(sel);
-                        if (sel) fetchAIExplanation(sel.alert_id);
-                      }}
-                    >
-                      {alerts.map(a => (
-                        <option key={a.alert_id} value={a.alert_id}>
-                          {a.employee_id} ({a.type})
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
 
                 {loadingReport ? (
                   <div className="flex flex-col items-center justify-center h-48 gap-2">
@@ -819,7 +967,8 @@ export default function App() {
 
           </div>
 
-        </div>
+          </div>
+        )}
 
       </main>
 

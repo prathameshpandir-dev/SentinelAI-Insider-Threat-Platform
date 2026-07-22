@@ -32,6 +32,13 @@ if GEMINI_API_KEY:
 else:
     print("Warning: GEMINI_API_KEY not found in environment. Using rule-based fallback for AI Assistant.")
 
+def clean_dept(dept_str):
+    if not dept_str:
+        return ""
+    if " - " in str(dept_str):
+        return str(dept_str).split(" - ", 1)[1].strip()
+    return str(dept_str).strip()
+
 def get_rule_based_fallback(employee, alert):
     """
     Constructs a detailed, structured, rule-based explanation of the incident
@@ -39,7 +46,7 @@ def get_rule_based_fallback(employee, alert):
     """
     name = employee.get("full_name", "Unknown Employee")
     role = employee.get("role", "Staff")
-    dept = employee.get("department", "General")
+    dept = clean_dept(employee.get("department", "General"))
     score = employee.get("current_score", 100)
     alert_type = alert.get("type", "Anomaly")
     desc = alert.get("description", "")
@@ -170,7 +177,7 @@ Analyze the following security alert and employee profile behavior timeline to w
 EMPLOYEE METADATA:
 - Name: {employee.get('full_name')}
 - Role: {employee.get('role')}
-- Department: {employee.get('department')}
+- Department: {clean_dept(employee.get('department'))}
 - Seniority: {employee.get('seniority_level')}
 - Privileged User: {employee.get('is_privileged_user')}
 - Current Behavior Trust Score: {employee.get('current_score')}/100
@@ -208,3 +215,112 @@ Keep the explanation grounded strictly in the provided event logs. Do not fabric
         # We don't cache database writes on temporary API errors, or we can cache to prevent spamming
         db.alerts.update_one({"alert_id": alert_id}, {"$set": {"ai_explanation": explanation}})
         return explanation
+
+def generate_employee_investigation_report(db, employee_id):
+    """
+    Generates an 8-section evidence-based AI Investigation Report using actual CERT Release 4.2 dataset events.
+    """
+    emp = db.employees.find_one({"employee_id": employee_id})
+    if not emp:
+        return "Error: Employee profile not found in database."
+
+    events = list(db.events.find({"employee_id": employee_id}).sort("timestamp", 1))
+    timeline = get_employee_timeline(db, employee_id)
+    
+    # Categorize CERT activity logs
+    logons = [e for e in events if e.get("type") == "logon"]
+    devices = [e for e in events if e.get("type") == "device"]
+    files = [e for e in events if e.get("type") == "file"]
+    emails = [e for e in events if e.get("type") == "email"]
+    https = [e for e in events if e.get("type") == "http"]
+
+    # Compute Evidence Metrics
+    off_hours_logons = [e for e in logons if e.get("details", {}).get("is_after_hours")]
+    usb_connects = [e for e in devices if e.get("details", {}).get("action") in ["Connect", "PlugIn"]]
+    confidential_files = [f for f in files if f.get("details", {}).get("file_sensitivity") in ["Confidential", "Restricted", "High"]]
+    ext_emails = [m for m in emails if m.get("details", {}).get("recipient_domain") not in ["dtaa.com", "company.com", "partnercorp.com"]]
+    cloud_https = [h for h in https if h.get("details", {}).get("url_category") in ["Cloud Storage", "Webmail"]]
+
+    # Read Psychometrics
+    psych = emp.get("psychometrics", {})
+    o_val, c_val, e_val, a_val, n_val = psych.get("O", 30), psych.get("C", 30), psych.get("E", 30), psych.get("A", 30), psych.get("N", 30)
+
+    score = emp.get("current_score", 100.0)
+    score_reasons = emp.get("score_reasons", [])
+
+    # Determine Verdict
+    if score < 50.0 or len(usb_connects) > 5 or len(confidential_files) > 5:
+        verdict = "CRITICAL INSIDER THREAT DETECTED"
+        verdict_badge = "🚨 CRITICAL RISK"
+    elif score < 80.0 or len(off_hours_logons) > 3 or len(ext_emails) > 3:
+        verdict = "SUSPICIOUS BEHAVIORAL DEVIATION"
+        verdict_badge = "⚠️ MEDIUM RISK"
+    else:
+        verdict = "CLEAN — NO ANOMALOUS ACTIVITY DETECTED"
+        verdict_badge = "✅ LOW RISK (CLEAN)"
+
+    # Format Evidence Section Lists
+    logon_ev_str = "\n".join([f"- Logged in at `{l.get('timestamp')}` on device `{l.get('details',{}).get('device_id','PC')}` (After-hours: {l.get('details',{}).get('is_after_hours', False)})" for l in (off_hours_logons[:5] or logons[:3])]) or "- Standard logon activity."
+    device_ev_str = "\n".join([f"- Plugged in USB Device on `{d.get('timestamp')}` at `{d.get('details',{}).get('device_id','PC')}`" for d in (usb_connects[:5] or devices[:3])]) or "- No unauthorized USB device connections."
+    file_ev_str = "\n".join([f"- Accessed `{f.get('details',{}).get('file_name','doc')}` ({f.get('details',{}).get('file_sensitivity','Normal')}) on `{f.get('timestamp')}`" for f in (confidential_files[:5] or files[:3])]) or "- Standard routine file activity."
+    email_ev_str = "\n".join([f"- Sent email to domain `{m.get('details',{}).get('recipient_domain','internal')}` with attachment: {m.get('details',{}).get('has_attachment', False)}" for m in (ext_emails[:5] or emails[:3])]) or "- Standard email communications."
+    http_ev_str = "\n".join([f"- Visited domain `{h.get('details',{}).get('domain','internal')}` (Category: {h.get('details',{}).get('url_category','General')})" for h in (cloud_https[:5] or https[:3])]) or "- Standard internal network browsing."
+
+    # Format Timeline Section
+    timeline_str = "\n".join([f"1. **[{t['timestamp']}]** ({t['type'].upper()} via {t.get('source_dataset','CERT 4.2')}): {t['description']}" for t in timeline[-8:]]) or "1. Standard routine operational activity."
+
+    reasons_str = "\n".join([f"- {r}" for r in score_reasons]) if score_reasons else "- Clean baseline (100% score rating)"
+
+    report = f"""# Insider Threat AI Investigation Report
+
+### 1. Executive Summary
+- **Employee Name**: {emp.get('full_name')} ({emp.get('employee_id')})
+- **Role / Title**: {emp.get('role')}
+- **Organization / Unit**: {clean_dept(emp.get('functional_unit'))} &middot; {clean_dept(emp.get('department'))}
+- **Supervisor**: {emp.get('supervisor')}
+- **Behavior Trust Score**: **{score}/100** ({verdict_badge})
+- **Dataset Evaluated**: Carnegie Mellon University CERT Insider Threat Dataset (Release 4.2)
+
+### 2. Suspicious Activities
+- **Off-Hours / Weekend Auth**: Identified **{len(off_hours_logons)}** logins outside standard operating hours.
+- **Removable Media Events**: Recorded **{len(usb_connects)}** USB device connection / data transfer logs.
+- **Sensitive File Interactions**: Detected **{len(confidential_files)}** confidential or restricted document operations.
+- **External Email Activity**: Flagged **{len(ext_emails)}** communications routed to external recipient domains.
+- **Web Anomalies**: Identified **{len(cloud_https)}** visits to cloud storage / external webmail portals.
+
+### 3. Supporting Evidence
+#### Logon Logs (`logon.csv`):
+{logon_ev_str}
+
+#### Removable Device Logs (`device.csv`):
+{device_ev_str}
+
+#### File Access Logs (`file.csv`):
+{file_ev_str}
+
+#### Email Activity Logs (`email.csv`):
+{email_ev_str}
+
+#### HTTP Web Logs (`http.csv`):
+{http_ev_str}
+
+### 4. Timeline of Events
+{timeline_str}
+
+### 5. Behavioral Analysis (Psychometrics & Trait Baseline)
+- **Openness (O)**: `{o_val}/50` &middot; **Conscientiousness (C)**: `{c_val}/50` &middot; **Extraversion (E)**: `{e_val}/50`
+- **Agreeableness (A)**: `{a_val}/50` &middot; **Neuroticism (N)**: `{n_val}/50`
+- **Psychometric Risk Indicator**: {("Elevated Neuroticism / Low Conscientiousness trait combination detected, associated with heightened policy deviation likelihood." if n_val > 35 or c_val < 20 else "Psychometric profile is within normal behavioral variance bounds.")}
+
+### 6. Risk Factors & Score Deductions
+{reasons_str}
+
+### 7. Recommended Action
+1. **Security Operations Center (SOC)**: Immediately review session logs on assigned workstations.
+2. **Access Governance**: Enforce time-boxed Just-in-Time (JIT) PAM controls for sensitive database resources.
+3. **Managerial Audit**: Notify supervisor **{emp.get('supervisor')}** to verify operational necessity for off-hours access.
+
+### 8. Final Verdict
+**{verdict}**
+"""
+    return report

@@ -11,7 +11,9 @@ import {
   KeyRound, 
   ArrowLeft,
   ShieldCheck,
-  Zap
+  Zap,
+  Sun,
+  Moon
 } from 'lucide-react';
 import { 
   auth, 
@@ -20,7 +22,7 @@ import {
   sendPasswordResetEmail 
 } from '../firebase';
 
-export default function LoginPage({ onLoginSuccess }) {
+export default function LoginPage({ onLoginSuccess, theme = 'dark', onToggleTheme }) {
   // Form State
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -212,8 +214,29 @@ export default function LoginPage({ onLoginSuccess }) {
   };
 
   return (
-    <div className="relative min-h-screen w-screen flex items-center justify-center bg-dark-bg text-gray-200 overflow-hidden font-sans select-none">
+    <div className={`relative min-h-screen w-screen flex items-center justify-center overflow-hidden font-sans select-none ${theme === 'light' ? 'light-theme bg-slate-50 text-slate-900' : 'dark-theme bg-dark-bg text-gray-200'}`}>
       
+      {/* Top Right Day/Night Theme Toggle */}
+      {onToggleTheme && (
+        <button
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? 'Switch to Day Mode (Light)' : 'Switch to Night Mode (Dark)'}
+          className="absolute top-5 right-5 z-20 flex items-center gap-1.5 px-3 py-1.5 glass rounded-lg text-xs font-semibold shadow-lg transition-all cursor-pointer text-gray-300 hover:text-white"
+        >
+          {theme === 'dark' ? (
+            <>
+              <Sun className="w-4 h-4 text-amber-400" />
+              <span>Day Mode</span>
+            </>
+          ) : (
+            <>
+              <Moon className="w-4 h-4 text-indigo-500" />
+              <span>Night Mode</span>
+            </>
+          )}
+        </button>
+      )}
+
       {/* Background Aesthetic Layer: Scanning laser line & Subtle Cyber Grid */}
       <div className="absolute inset-0 pointer-events-none opacity-20">
         <div className="absolute inset-0 bg-[radial-gradient(#1F293D_1px,transparent_1px)] [background-size:24px_24px]"></div>

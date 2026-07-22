@@ -34,9 +34,12 @@ def parse_date_robust(val):
         return val
 
 
+from pymongo.errors import DuplicateKeyError
+
 class MockCollection:
     def __init__(self, filename):
         self.filepath = os.path.join("backend", "mock_db", filename)
+        self._unique_fields = set()
         os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
         if not os.path.exists(self.filepath):
             with open(self.filepath, "w") as f:
@@ -53,6 +56,10 @@ class MockCollection:
                 for doc in data:
                     if "timestamp" in doc:
                         doc["timestamp"] = parse_date_robust(doc["timestamp"])
+                    if "created_at" in doc:
+                        doc["created_at"] = parse_date_robust(doc["created_at"])
+                    if "last_login" in doc:
+                        doc["last_login"] = parse_date_robust(doc["last_login"])
                 self._cache = data
                 return data
         except Exception:
@@ -60,19 +67,22 @@ class MockCollection:
 
     def _write_data(self, data):
         self._cache = data
+        def make_serializable(obj):
+            if isinstance(obj, datetime):
+                return obj.isoformat()
+            if isinstance(obj, dict):
+                return {k: make_serializable(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [make_serializable(i) for i in obj]
+            return obj
+
         serializable_data = []
         for doc in data:
             new_doc = doc.copy()
             if "_id" in new_doc:
                 new_doc["_id"] = str(new_doc["_id"])
             for key, val in new_doc.items():
-                if isinstance(val, datetime):
-                    new_doc[key] = val.isoformat()
-                elif isinstance(val, dict):
-                    new_doc[key] = val.copy()
-                    for subkey, subval in new_doc[key].items():
-                        if isinstance(subval, datetime):
-                            new_doc[key][subkey] = subval.isoformat()
+                new_doc[key] = make_serializable(val)
             serializable_data.append(new_doc)
             
         with open(self.filepath, "w") as f:
@@ -141,17 +151,31 @@ class MockCollection:
 
     def insert_one(self, doc):
         data = self._read_data()
+        # Enforce unique index rules if defined
+        for field in getattr(self, "_unique_fields", set()):
+            if field in doc and doc[field] is not None:
+                val = doc[field]
+                for existing in data:
+                    if existing.get(field) == val:
+                        raise DuplicateKeyError(f"E11000 duplicate key error collection: index: {field}_1 dup key: {{ {field}: \"{val}\" }}")
+        
         if "_id" not in doc:
-            doc["_id"] = str(datetime.now().timestamp())
+            from bson import ObjectId
+            doc["_id"] = ObjectId()
         data.append(doc)
         self._write_data(data)
-        return doc
+        
+        class MockInsertOneResult:
+            def __init__(self, inserted_id):
+                self.inserted_id = inserted_id
+        return MockInsertOneResult(doc["_id"])
 
     def insert_many(self, docs):
         data = self._read_data()
         for doc in docs:
             if "_id" not in doc:
-                doc["_id"] = str(datetime.now().timestamp())
+                from bson import ObjectId
+                doc["_id"] = ObjectId()
             data.append(doc)
         self._write_data(data)
         return docs
@@ -161,22 +185,28 @@ class MockCollection:
         found = False
         
         set_fields = update.get("$set", {})
+        inc_fields = update.get("$inc", {})
         setOnInsert = update.get("$setOnInsert", {})
         
+        target_doc = None
         for doc in data:
             if self._match_query(doc, query):
-                for k, v in set_fields.items():
-                    if k.startswith("details."):
-                        subkey = k.split(".")[1]
-                        if "details" not in doc:
-                            doc["details"] = {}
-                        doc["details"][subkey] = v
-                    else:
-                        doc[k] = v
+                target_doc = doc
                 found = True
                 break
-                
-        if not found and upsert:
+
+        if found and target_doc is not None:
+            for k, v in set_fields.items():
+                if k.startswith("details."):
+                    subkey = k.split(".")[1]
+                    if "details" not in target_doc:
+                        target_doc["details"] = {}
+                    target_doc["details"][subkey] = v
+                else:
+                    target_doc[k] = v
+            for k, v in inc_fields.items():
+                target_doc[k] = target_doc.get(k, 0) + v
+        elif not found and upsert:
             new_doc = query.copy()
             for k, v in set_fields.items():
                 if k.startswith("details."):
@@ -186,12 +216,19 @@ class MockCollection:
                     new_doc["details"][subkey] = v
                 else:
                     new_doc[k] = v
+            for k, v in inc_fields.items():
+                new_doc[k] = v
             for k, v in setOnInsert.items():
                 new_doc[k] = v
             data.append(new_doc)
             
         self._write_data(data)
-        return found
+        
+        class MockUpdateResult:
+            def __init__(self, matched, modified):
+                self.matched_count = matched
+                self.modified_count = modified
+        return MockUpdateResult(1 if found else (1 if upsert else 0), 1 if found or upsert else 0)
 
     def update_many(self, query, update):
         data = self._read_data()
@@ -215,7 +252,16 @@ class MockCollection:
         return original_len - len(data)
 
     def create_index(self, keys, **kwargs):
-        pass
+        if kwargs.get("unique"):
+            if not hasattr(self, "_unique_fields"):
+                self._unique_fields = set()
+            if isinstance(keys, list):
+                for k in keys:
+                    field = k[0] if isinstance(k, tuple) else k
+                    self._unique_fields.add(field)
+            elif isinstance(keys, str):
+                self._unique_fields.add(keys)
+        return "index_created"
 
     def bulk_write(self, operations):
         data = self._read_data()
@@ -297,9 +343,34 @@ class MockDatabase:
         self.trust_scores = MockCollection("trust_scores.json")
         self.alerts = MockCollection("alerts.json")
         self.simulations = MockCollection("simulations.json")
+        self.jit_tokens = MockCollection("jit_tokens.json")
+        self.users = MockCollection("users.json")
+        self._collections = {
+            "employees": self.employees,
+            "events": self.events,
+            "trust_scores": self.trust_scores,
+            "alerts": self.alerts,
+            "simulations": self.simulations,
+            "jit_tokens": self.jit_tokens,
+            "users": self.users,
+        }
 
     def get_database(self):
         return self
+
+    def __getitem__(self, item):
+        if item not in self._collections:
+            self._collections[item] = MockCollection(f"{item}.json")
+            setattr(self, item, self._collections[item])
+        return self._collections[item]
+
+    def __getattr__(self, name):
+        if name in self._collections:
+            return self._collections[name]
+        coll = MockCollection(f"{name}.json")
+        self._collections[name] = coll
+        setattr(self, name, coll)
+        return coll
 
 
 def get_db(mongodb_uri=None):
@@ -321,3 +392,4 @@ def get_db(mongodb_uri=None):
     except Exception:
         print("Database Connected: Fallback File-Based JSON Database (Active)")
         return MockDatabase()
+

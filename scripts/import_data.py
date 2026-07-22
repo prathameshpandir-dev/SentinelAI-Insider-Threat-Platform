@@ -28,7 +28,9 @@ db = get_db(MONGODB_URI)
 
 # Helper to parse boolean values
 def parse_bool(val):
-    return val.strip().lower() in ("true", "1", "yes")
+    if not val:
+        return False
+    return str(val).strip().lower() in ("true", "1", "yes")
 
 # Helper to parse datetime values
 def parse_date(val):
@@ -60,32 +62,74 @@ def setup_indexes():
     db.alerts.create_index("timestamp")
     print("Indexes established successfully.")
 
+def load_psychometrics():
+    psych_file = "dataset/kaggle_raw/psychometric.csv"
+    data = {}
+    if os.path.exists(psych_file):
+        with open(psych_file, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                uid = row.get("user_id") or row.get("user")
+                if uid:
+                    data[uid] = {
+                        "O": parse_float(row.get("O", 0)),
+                        "C": parse_float(row.get("C", 0)),
+                        "E": parse_float(row.get("E", 0)),
+                        "A": parse_float(row.get("A", 0)),
+                        "N": parse_float(row.get("N", 0)),
+                    }
+    return data
+
 def import_employees(reset=False):
     if reset:
         print("Resetting employees collection...")
         db.employees.delete_many({})
     
-    csv_path = "dataset/employees.csv"
+    # Check LDAP file first if available, fallback to converted dataset/employees.csv
+    csv_path = "dataset/kaggle_raw/LDAP/2009-12.csv"
+    if not os.path.exists(csv_path):
+        csv_path = "dataset/employees.csv"
+
     if not os.path.exists(csv_path):
         print(f"Error: {csv_path} not found.")
         return 0
+
+    psych_data = load_psychometrics()
 
     operations = []
     count = 0
     with open(csv_path, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            emp_id = row["employee_id"]
+            emp_id = row.get("user_id") or row.get("employee_id")
+            if not emp_id:
+                continue
+
+            name = row.get("employee_name") or row.get("full_name") or f"User {emp_id}"
+            email = row.get("email") or f"{emp_id}@dtaa.com"
+            role = row.get("role") or "Employee"
+            b_unit = row.get("business_unit") or "1"
+            f_unit = row.get("functional_unit") or "Corporate Operations"
+            dept = row.get("department") or f_unit or "General"
+            team = row.get("team") or ""
+            supervisor = row.get("supervisor") or row.get("manager_id") or "Executive Management"
+            is_priv = parse_bool(row.get("is_privileged_user")) or any(w in role.lower() for w in ["admin", "it", "sysadmin", "lead", "director", "manager", "vicepresident"])
+
             emp_doc = {
                 "employee_id": emp_id,
-                "full_name": row["full_name"],
-                "department": row["department"],
-                "role": row["role"],
-                "seniority_level": row["seniority_level"],
-                "is_privileged_user": parse_bool(row["is_privileged_user"]),
-                "hire_date": row["hire_date"],
-                "manager_id": row["manager_id"] if row["manager_id"] else None,
-                "office_location": row["office_location"],
+                "full_name": name,
+                "email": email,
+                "role": role,
+                "business_unit": b_unit,
+                "functional_unit": f_unit,
+                "department": dept,
+                "team": team,
+                "supervisor": supervisor,
+                "seniority_level": "Senior" if is_priv else "Mid",
+                "is_privileged_user": is_priv,
+                "hire_date": row.get("hire_date", "2022-01-15"),
+                "office_location": row.get("office_location", "HQ Corporate Network"),
+                "psychometrics": psych_data.get(emp_id, {"O": 30, "C": 30, "E": 30, "A": 30, "N": 30}),
                 "current_score": 100.0
             }
             operations.append(UpdateOne(
@@ -160,6 +204,7 @@ def import_events(filename, event_type, reset=False):
                 "employee_id": emp_id,
                 "timestamp": timestamp,
                 "type": event_type,
+                "source_dataset": f"{event_type}.csv",
                 "details": details
             }
             
@@ -253,6 +298,14 @@ def main():
     # Import Alerts from Ground Truth labels
     alert_count = import_ground_truth(reset)
     print(f"Loaded {alert_count} ground-truth security alerts.")
+
+    # Recalculate Behavior Trust Scores for all users using active event log deductions
+    print("\nRecalculating Behavior Trust Scores for all employees...")
+    try:
+        from backend.trust_score import run_score_engine_all_users
+    except ImportError:
+        from trust_score import run_score_engine_all_users
+    run_score_engine_all_users(db)
 
     print("\nData Import Completed successfully.")
     

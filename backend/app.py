@@ -12,11 +12,19 @@ from pymongo import MongoClient
 try:
     from backend.trust_score import recalculate_score, run_score_engine_all_users
     from backend.timeline import get_employee_timeline
-    from backend.ai_assistant import generate_ai_explanation
+    from backend.ai_assistant import generate_ai_explanation, generate_employee_investigation_report
+    from backend.jit_pam import (
+        create_jit_token_request, process_jit_approval, revoke_jit_token,
+        get_jit_tokens, get_pam_dashboard_metrics, SENSITIVE_RESOURCES
+    )
 except ImportError:
     from trust_score import recalculate_score, run_score_engine_all_users
     from timeline import get_employee_timeline
-    from ai_assistant import generate_ai_explanation
+    from ai_assistant import generate_ai_explanation, generate_employee_investigation_report
+    from jit_pam import (
+        create_jit_token_request, process_jit_approval, revoke_jit_token,
+        get_jit_tokens, get_pam_dashboard_metrics, SENSITIVE_RESOURCES
+    )
 
 app = Flask(__name__)
 # Enable CORS for frontend client port matching (usually 5173 for Vite)
@@ -121,15 +129,120 @@ def health_check():
         "gemini_api": "Configured" if GEMINI_API_KEY else "Fallback Mode"
     })
 
+def clean_department_name(dept_str):
+    if not dept_str:
+        return ""
+    if " - " in dept_str:
+        return dept_str.split(" - ", 1)[1].strip()
+    return dept_str.strip()
+
+@app.route("/api/departments", methods=["GET"])
+@require_auth
+def get_departments():
+    """Returns dynamic unique list of LDAP departments / organizational units."""
+    try:
+        employees = list(db.employees.find({}, {"department": 1, "functional_unit": 1, "business_unit": 1}))
+        units = set()
+        for e in employees:
+            for key in ["department", "functional_unit", "business_unit"]:
+                val = e.get(key)
+                if val:
+                    units.add(clean_department_name(val))
+        sorted_units = sorted(list(units))
+        return jsonify(["All Units"] + sorted_units)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 @app.route("/api/employees", methods=["GET"])
 @require_auth
 def get_employees():
-    """Returns all employee profiles sorted by Behavior Trust Score ascending (riskiest first)."""
+    """Returns all employee profiles sorted by Behavior Trust Score ascending (riskiest first). Option to filter by department/unit."""
+    dept = request.args.get("dept")
+    query = {}
+    if dept and dept not in ["All", "All Units", "All Departments"]:
+        query["$or"] = [
+            {"department": dept},
+            {"functional_unit": dept},
+            {"business_unit": dept},
+            {"department": {"$regex": f" - {dept}$"}},
+            {"functional_unit": {"$regex": f" - {dept}$"}},
+            {"business_unit": {"$regex": f" - {dept}$"}}
+        ]
     try:
-        employees = list(db.employees.find({}, {"_id": 0}))
-        # Sort riskiest employees first
+        employees = list(db.employees.find(query, {"_id": 0}))
         employees.sort(key=lambda x: x.get("current_score", 100.0))
         return jsonify(employees)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/dashboard", methods=["GET"])
+@require_auth
+def get_dashboard_stats():
+    """Returns overall real-time security dashboard metrics from active CERT 4.2 dataset."""
+    dept = request.args.get("dept")
+    emp_query = {}
+    if dept and dept not in ["All", "All Units", "All Departments"]:
+        emp_query["$or"] = [
+            {"department": dept},
+            {"functional_unit": dept},
+            {"business_unit": dept},
+            {"department": {"$regex": f" - {dept}$"}},
+            {"functional_unit": {"$regex": f" - {dept}$"}},
+            {"business_unit": {"$regex": f" - {dept}$"}}
+        ]
+    
+    try:
+        employees = list(db.employees.find(emp_query, {"_id": 0}))
+        emp_ids = [e["employee_id"] for e in employees]
+        
+        event_query = {"employee_id": {"$in": emp_ids}} if emp_query else {}
+        total_events = db.events.count_documents(event_query)
+        
+        logon_count = db.events.count_documents({**event_query, "type": "logon"})
+        device_count = db.events.count_documents({**event_query, "type": "device"})
+        file_count = db.events.count_documents({**event_query, "type": "file"})
+        email_count = db.events.count_documents({**event_query, "type": "email"})
+        http_count = db.events.count_documents({**event_query, "type": "http"})
+        
+        high_risk = sum(1 for e in employees if e.get("current_score", 100.0) < 50.0)
+        med_risk = sum(1 for e in employees if 50.0 <= e.get("current_score", 100.0) < 80.0)
+        low_risk = sum(1 for e in employees if e.get("current_score", 100.0) >= 80.0)
+        
+        org_dist = {}
+        for e in employees:
+            unit = e.get("department") or e.get("functional_unit") or "General"
+            org_dist[unit] = org_dist.get(unit, 0) + 1
+            
+        return jsonify({
+            "total_employees": len(employees),
+            "total_activities": total_events,
+            "high_risk_employees": high_risk,
+            "medium_risk_employees": med_risk,
+            "low_risk_employees": low_risk,
+            "logon_events": logon_count,
+            "usb_events": device_count,
+            "file_events": file_count,
+            "email_events": email_count,
+            "http_events": http_count,
+            "org_distribution": org_dist,
+            "event_distribution": {
+                "Logon": logon_count,
+                "USB Device": device_count,
+                "File Access": file_count,
+                "Email": email_count,
+                "HTTP Browsing": http_count
+            }
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/employees/<employee_id>/investigation", methods=["GET"])
+@require_auth
+def get_employee_investigation_route(employee_id):
+    """Generates an 8-section evidence-based AI Investigation Report using actual CERT Release 4.2 dataset events."""
+    try:
+        report = generate_employee_investigation_report(db, employee_id)
+        return jsonify({"employee_id": employee_id, "report": report})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -149,7 +262,6 @@ def get_trust_history(employee_id):
     """Fetches chronological trust score historical snapshots."""
     try:
         history = list(db.trust_scores.find({"employee_id": employee_id}, {"_id": 0}).sort("timestamp", 1))
-        # Format timestamps to strings
         for h in history:
             if isinstance(h["timestamp"], datetime):
                 h["timestamp"] = h["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
@@ -474,13 +586,26 @@ def security_chat():
                 emp_list = "\n".join([f"- **{e['full_name']}** ({e['employee_id']}) - {e['role']} (Score: {e['current_score']})" for e in employees[:10]])
                 return f"Employees in the **{found_dept}** department (showing top 10 of {len(employees)}):\n\n{emp_list}\n\n*This response was generated using local keyword parsing.*"
 
+        elif "access" in msg_lower or "jit" in msg_lower or "active" in msg_lower or "pending" in msg_lower or "token" in msg_lower:
+            tokens = get_jit_tokens(db)
+            active = [t for t in tokens if t.get("status") == "active"]
+            pending = [t for t in tokens if t.get("status") == "pending"]
+            
+            if "pending" in msg_lower:
+                lines = [f"- **{t['employee_name']}** ({t['employee_id']}) requested **{t['resource']}** (Risk: {t['risk_level'].upper()})" for t in pending]
+                return f"Pending JIT Privileged Access Requests ({len(pending)} total):\n\n" + ("\n".join(lines) or "No pending approval requests.")
+            else:
+                lines = [f"- **{t['employee_name']}** ({t['employee_id']}) -> **{t['resource']}** (Expires: {t.get('expiry_time', 'N/A')})" for t in active]
+                return f"Currently Active JIT Privileged Access Tokens ({len(active)} active):\n\n" + ("\n".join(lines) or "No active privileged sessions.")
+
         # General helper reply
         return (
-            "Hello, I am GarudaAI's interactive assistant. I can query our security database. Try asking:\n"
+            "Hello, I am GarudaAI's interactive assistant. I can query our security database & JIT PAM tokens. Try asking:\n"
+            "- 'Who currently has active access to sensitive resources?'\n"
+            "- 'Show pending privileged access requests'\n"
             "- 'Show employees below score 50'\n"
-            "- 'List privileged administrators'\n"
-            "- 'Show employees in the Finance department'\n\n"
-            "*This response was generated using local keyword parsing.*"
+            "- 'List privileged administrators'\n\n"
+            "*This response was generated using local security keyword parsing.*"
         )
 
     # If Gemini is configured and active
@@ -514,6 +639,121 @@ Use the provided database context to construct your answer. If the question requ
             
     else:
         return jsonify({"response": run_fallback_chat(message)})
+
+
+# --- JIT PRIVILEGED ACCESS MANAGEMENT (PAM) ROUTES ---
+
+@app.route("/api/pam/resources", methods=["GET"])
+def get_pam_resources():
+    """Returns the list of sensitive resources supported by JIT PAM."""
+    return jsonify(SENSITIVE_RESOURCES)
+
+@app.route("/api/pam/metrics", methods=["GET"])
+@require_auth
+def get_pam_metrics():
+    """Fetches JIT PAM dashboard metrics (active, pending, expired, revoked counts, avg approval time)."""
+    try:
+        metrics = get_pam_dashboard_metrics(db)
+        return jsonify(metrics)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/pam/tokens", methods=["GET"])
+@require_auth
+def get_pam_tokens():
+    """Fetches list of JIT tokens with optional filters for employee_id and status."""
+    emp_id = request.args.get("employee_id")
+    status = request.args.get("status")
+    try:
+        tokens = get_jit_tokens(db, employee_id=emp_id, status=status)
+        return jsonify(tokens)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/pam/request", methods=["POST"])
+@require_auth
+@limiter.limit("10 per minute")
+def request_jit_access():
+    """Submits a new JIT Privileged Access request, runs AI risk matrix evaluation, and issues token/approval state."""
+    data = request.json or {}
+    emp_id = data.get("employee_id")
+    resource = data.get("resource")
+    purpose = data.get("purpose", "")
+    justification = data.get("justification", "")
+    duration = data.get("duration_minutes", 15)
+
+    if not emp_id or not resource or not justification:
+        return jsonify({"error": "Missing required parameters: 'employee_id', 'resource', 'justification'"}), 400
+
+    try:
+        token_doc, status_code = create_jit_token_request(
+            db=db,
+            employee_id=emp_id,
+            resource=resource,
+            purpose=purpose,
+            justification=justification,
+            duration_minutes=duration
+        )
+        # Format dates for JSON return
+        for date_key in ["generated_time", "request_time", "expiry_time"]:
+            if isinstance(token_doc.get(date_key), datetime):
+                token_doc[date_key] = token_doc[date_key].strftime("%Y-%m-%d %H:%M:%S")
+
+        return jsonify(token_doc), status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/pam/approve", methods=["POST"])
+@require_auth
+def approve_jit_request():
+    """Approves or rejects a pending JIT request (Role-gated for Manager / Security / Admin)."""
+    data = request.json or {}
+    token_id = data.get("token_id")
+    approver_id = data.get("approver_id", "ANALYST_ADMIN")
+    approver_role = data.get("approver_role", "admin")
+    action = data.get("action", "approve")  # 'approve' or 'reject'
+    notes = data.get("notes", "")
+
+    if not token_id or not action:
+        return jsonify({"error": "Missing required parameters 'token_id' and 'action'"}), 400
+
+    try:
+        res, status_code = process_jit_approval(
+            db=db,
+            token_id=token_id,
+            approver_id=approver_id,
+            approver_role=approver_role,
+            action=action,
+            notes=notes
+        )
+        return jsonify(res), status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/api/pam/revoke", methods=["POST"])
+@require_auth
+def revoke_jit_access():
+    """Emergency Kill-Switch: Instantly revokes an active JIT token (Role-gated for Security / Admin)."""
+    data = request.json or {}
+    token_id = data.get("token_id")
+    revoker_id = data.get("revoker_id", "SECURITY_ADMIN")
+    revoker_role = data.get("revoker_role", "admin")
+    reason = data.get("reason", "Emergency Administrative Kill-Switch Triggered")
+
+    if not token_id:
+        return jsonify({"error": "Missing required parameter 'token_id'"}), 400
+
+    try:
+        res, status_code = revoke_jit_token(
+            db=db,
+            token_id=token_id,
+            revoker_id=revoker_id,
+            revoker_role=revoker_role,
+            reason=reason
+        )
+        return jsonify(res), status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # Start Server

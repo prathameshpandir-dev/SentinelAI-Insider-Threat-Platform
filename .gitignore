@@ -48,6 +48,11 @@ null
 Thumbs.db
 ehthumbs.db
 
+# Office Lock Files
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
 # IDE & Editor Settings
 .vscode/
 !.vscode/extensions.json
