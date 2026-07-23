@@ -225,10 +225,47 @@ class TestGarudaAuthDB(unittest.TestCase):
         # Password should be hashed (not equal to raw password)
         self.assertNotEqual(hashed, raw_password)
 
-        # Verify correct and incorrect passwords
-        self.assertTrue(verify_user_password(hashed, raw_password))
-        self.assertFalse(verify_user_password(hashed, "WrongPassword123!"))
+        # Verify correct and incorrect passwords using PQC user document
+        self.assertTrue(verify_user_password(user_db_doc["user"], raw_password))
+        self.assertFalse(verify_user_password(user_db_doc["user"], "WrongPassword123!"))
+
+    def test_09_api_auth_login_endpoint(self):
+        """Test Flask HTTP /api/auth/login endpoint."""
+        from backend.app import app, db as app_db
+        app.config["TESTING"] = True
+        client = app.test_client()
+
+        # 1. Create a user
+        create_user(
+            full_name="Test API User",
+            email="apiuser@garuda.ai",
+            employee_id="GAR-9001",
+            department="SOC",
+            role="Analyst",
+            password="CorrectPassword123!",
+            db=app_db
+        )
+
+        # 2. Test successful HTTP login
+        res_ok = client.post("/api/auth/login", json={
+            "email": "apiuser@garuda.ai",
+            "password": "CorrectPassword123!"
+        })
+        self.assertEqual(res_ok.status_code, 200)
+        data_ok = res_ok.get_json()
+        self.assertTrue(data_ok["success"])
+        self.assertEqual(data_ok["user"]["email"], "apiuser@garuda.ai")
+
+        # 3. Test incorrect password HTTP login
+        res_fail = client.post("/api/auth/login", json={
+            "email": "apiuser@garuda.ai",
+            "password": "WrongPassword!"
+        })
+        self.assertEqual(res_fail.status_code, 401)
+        data_fail = res_fail.get_json()
+        self.assertFalse(data_fail["success"])
 
 
 if __name__ == "__main__":
     unittest.main()
+

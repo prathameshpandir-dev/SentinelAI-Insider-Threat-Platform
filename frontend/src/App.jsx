@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Shield, ShieldAlert, ShieldCheck, Search, Users, User, Clock, 
-  AlertTriangle, FileText, HardDrive, Mail, Globe, Key, Terminal, 
+  AlertTriangle, FileText, HardDrive, Mail, Globe, Key, KeyRound, Lock, CheckCircle2, Terminal, 
   RefreshCw, Send, Brain, ChevronRight, Activity, Cpu, AlertCircle, Info, LogOut, Sun, Moon
 } from 'lucide-react';
 import { Chart } from 'chart.js/auto';
@@ -16,6 +16,15 @@ export default function App() {
   const [authUser, setAuthUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
 
+  // Change Password Modal State
+  const [showChangePassModal, setShowChangePassModal] = useState(false);
+  const [currPass, setCurrPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [passLoading, setPassLoading] = useState(false);
+  const [passMsg, setPassMsg] = useState('');
+  const [passErr, setPassErr] = useState('');
+
   // Theme State ('dark' | 'light')
   const [theme, setTheme] = useState(() => {
     return localStorage.getItem('garuda_theme') || 'dark';
@@ -29,6 +38,11 @@ export default function App() {
 
   // Navigation Tab State ('threat_console' | 'jit_pam')
   const [activeTab, setActiveTab] = useState('threat_console');
+
+  // NEW JIT WORKFLOW STATE (Employee Workstation Lock Simulation)
+  const [criticalThreshold, setCriticalThreshold] = useState(30);
+  const [employeeLocks, setEmployeeLocks] = useState({}); // { [empId]: { status, countdown, lockTime, token } }
+  const [triggeredEmps, setTriggeredEmps] = useState(new Set());
 
   // Application State
   const [employees, setEmployees] = useState([]);
@@ -72,7 +86,7 @@ export default function App() {
   const chartInstance = useRef(null);
   const chatBottomRef = useRef(null);
 
-  // Monitor Firebase Auth session persistence
+  // Monitor Auth session persistence
   useEffect(() => {
     if (isFirebaseConfigured && auth) {
       const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -101,6 +115,14 @@ export default function App() {
       });
       return () => unsubscribe();
     } else {
+      const storedUser = localStorage.getItem('garuda_user');
+      if (storedUser) {
+        try {
+          setAuthUser(JSON.parse(storedUser));
+        } catch (e) {
+          localStorage.removeItem('garuda_user');
+        }
+      }
       setAuthLoading(false);
     }
   }, []);
@@ -109,7 +131,67 @@ export default function App() {
     if (isFirebaseConfigured && auth) {
       await signOut(auth);
     }
+    localStorage.removeItem('garuda_user');
+    localStorage.removeItem('garuda_token');
     setAuthUser(null);
+  };
+
+  const handleChangePasswordSubmit = async (e) => {
+    e.preventDefault();
+    setPassErr('');
+    setPassMsg('');
+
+    const targetEmail = authUser?.email || (localStorage.getItem('garuda_user') ? JSON.parse(localStorage.getItem('garuda_user')).email : 'admin@garuda.ai');
+
+    if (!currPass || !newPass || !confirmPass) {
+      setPassErr('All fields are required.');
+      return;
+    }
+
+    if (newPass !== confirmPass) {
+      setPassErr('New password and confirm password do not match.');
+      return;
+    }
+
+    if (newPass.length < 6) {
+      setPassErr('New password must be at least 6 characters.');
+      return;
+    }
+
+    setPassLoading(true);
+
+    try {
+      const response = await fetch(`${API_BASE}/auth/change-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: targetEmail,
+          current_password: currPass,
+          new_password: newPass
+        })
+      });
+
+      const data = await response.json();
+
+      if (response.ok && data.success) {
+        setPassMsg('Password updated with ML-KEM-768 Post-Quantum Protection!');
+        setCurrPass('');
+        setNewPass('');
+        setConfirmPass('');
+        setTimeout(() => {
+          setShowChangePassModal(false);
+          setPassMsg('');
+        }, 1800);
+      } else {
+        setPassErr(data.error || 'Failed to change password. Please check your current password.');
+      }
+    } catch (err) {
+      console.error("Change password connection error:", err);
+      // If backend Flask server is offline or unreachable
+      setPassErr('Backend server offline. Please ensure "python backend/app.py" is running on port 5000.');
+    } finally {
+      setPassLoading(false);
+    }
   };
 
   // Initialize and Fetch Initial Dashboard Data
@@ -124,10 +206,17 @@ export default function App() {
 
   // Auto select first matching employee if currently selected employee is filtered out
   useEffect(() => {
-    if (filteredEmployees.length > 0 && (!selectedEmp || !filteredEmployees.some(e => e.employee_id === selectedEmp.employee_id))) {
-      setSelectedEmp(filteredEmployees[0]);
+    const list = (employees || []).filter(e => {
+      if (!e) return false;
+      const name = e.full_name || '';
+      const matchesSearch = name.toLowerCase().includes((search || '').toLowerCase());
+      const matchesDept = deptFilter === 'All' || deptFilter === 'All Units' || cleanDept(e.department) === deptFilter;
+      return matchesSearch && matchesDept;
+    });
+    if (list.length > 0 && (!selectedEmp || !list.some(e => e && e.employee_id === selectedEmp.employee_id))) {
+      setSelectedEmp(list[0]);
     }
-  }, [deptFilter, search]);
+  }, [deptFilter, search, employees]);
 
   // Fetch employee details when selection changes
   useEffect(() => {
@@ -141,70 +230,395 @@ export default function App() {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [chatHistory]);
 
-  // Render History Chart.js Line Chart
+  // 1. JIT Warning Countdown & Expiration Timer Effect
   useEffect(() => {
-    if (scoreHistory.length > 0 && chartRef.current) {
-      if (chartInstance.current) {
-        chartInstance.current.destroy();
-      }
-      
-      const ctx = chartRef.current.getContext('2d');
-      const labels = scoreHistory.map(h => h.timestamp.split(' ')[0]);
-      const scores = scoreHistory.map(h => h.score);
+    const timer = setInterval(() => {
+      let logsToTrigger = [];
 
-      chartInstance.current = new Chart(ctx, {
-        type: 'line',
-        data: {
-          labels: labels,
-          datasets: [{
-            label: 'Behavior Trust Score',
-            data: scores,
-            borderColor: '#3B82F6',
-            backgroundColor: 'rgba(59, 130, 246, 0.05)',
-            borderWidth: 2,
-            tension: 0.3,
-            fill: true,
-            pointBackgroundColor: '#3B82F6',
-            pointBorderColor: '#090D16',
-            pointHoverRadius: 6,
-          }]
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { display: false },
-            tooltip: {
-              backgroundColor: theme === 'light' ? '#FFFFFF' : '#121826',
-              titleColor: theme === 'light' ? '#0F172A' : '#94A3B8',
-              bodyColor: theme === 'light' ? '#1E293B' : '#F3F4F6',
-              borderColor: theme === 'light' ? '#E2E8F0' : '#1F293D',
-              borderWidth: 1,
-              callbacks: {
-                label: function(context) {
-                  const idx = context.dataIndex;
-                  const reason = scoreHistory[idx]?.reason || 'Standard update';
-                  return ` Score: ${context.raw} (${reason})`;
+      setEmployeeLocks(prev => {
+        const updated = { ...prev };
+        let changed = false;
+
+        Object.keys(updated).forEach(empId => {
+          const lock = updated[empId];
+          if (lock.status === 'WARNING' && lock.countdown > 0) {
+            changed = true;
+            const newCount = lock.countdown - 1;
+            updated[empId] = {
+              ...lock,
+              countdown: newCount,
+              status: newCount === 0 ? 'LOCKED' : 'WARNING'
+            };
+
+            if (newCount === 0) {
+              logsToTrigger.push(empId);
+            }
+          }
+
+          // Handle Token Expiration Timer
+          if (lock.token && lock.token.status === 'Active') {
+            const elapsed = Math.floor((Date.now() - lock.token.createdAt) / 1000);
+            const remaining = Math.max(0, 60 - elapsed);
+            if (remaining !== lock.token.timeLeft) {
+              changed = true;
+              updated[empId] = {
+                ...lock,
+                token: {
+                  ...lock.token,
+                  timeLeft: remaining,
+                  status: remaining === 0 ? 'Expired' : 'Active'
                 }
+              };
+            }
+          }
+        });
+
+        return changed ? updated : prev;
+      });
+
+      // Trigger automatic lock event logging if timer reaches 0
+      logsToTrigger.forEach(empId => {
+        logTimelineEvent(empId, "• Countdown Reached Zero", "Critical");
+        logTimelineEvent(empId, "• Workstation Automatically Locked", "Critical");
+      });
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, []);
+
+  // 2. Critical Threshold Trust Score Monitor Effect
+  useEffect(() => {
+    if (!selectedEmp) return;
+    const empId = selectedEmp.employee_id;
+    const score = selectedEmp.current_score;
+
+    if (typeof score === 'number' && score < criticalThreshold) {
+      if (!triggeredEmps.has(empId)) {
+        setTriggeredEmps(prev => new Set([...prev, empId]));
+
+        setEmployeeLocks(prev => ({
+          ...prev,
+          [empId]: {
+            status: 'WARNING',
+            countdown: 30,
+            lockTime: new Date().toLocaleTimeString(),
+            token: null
+          }
+        }));
+
+        logTimelineEvent(empId, "Critical Trust Threshold Reached", "Critical");
+      }
+    }
+  }, [selectedEmp?.current_score, criticalThreshold, employeeLocks]);
+
+  // Admin Just-in-Time Access Token Generation
+  // Admin Just-in-Time Access Token Generation (MongoDB API & Fallback)
+  const handleGenerateJitToken = async (empId) => {
+    if (!selectedEmp) return;
+    try {
+      const response = await fetch(`${API_BASE}/jit/tokens/issue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employee_id: empId,
+          employee_name: selectedEmp.full_name,
+          department: selectedEmp.functional_unit || selectedEmp.department || 'SOC Division',
+          admin_id: authUser?.uid || 'GAR-0001',
+          admin_name: authUser?.displayName || 'Lead Security Administrator',
+          access_type: 'Full Access',
+          granted_permissions: [
+            "Dashboard", "Employee List", "Investigations", "AI Investigation", 
+            "Reports", "Analytics", "Activity Timeline", "Trust Score", 
+            "Alerts", "User Management", "Settings", "Export Data", 
+            "Audit Logs", "Model Management", "Dataset Upload", "System Configuration"
+          ],
+          preset_duration: '1 Hour'
+        })
+      });
+
+      const data = await response.json();
+      if (data.success) {
+        const tokenObj = {
+          tokenId: data.token.token_id,
+          token: data.secure_token,
+          createdAt: Date.now(),
+          expiresAt: new Date(data.token.expires_at).getTime(),
+          generatedTime: new Date(data.token.issued_at).toLocaleTimeString(),
+          expiryTime: new Date(data.token.expires_at).toLocaleTimeString(),
+          generatedBy: data.token.admin_name,
+          employeeName: data.token.employee_name,
+          employeeId: empId,
+          riskLevel: 'Critical',
+          score: selectedEmp.current_score || 0,
+          status: 'Active',
+          grantedPermissions: data.token.granted_permissions
+        };
+
+        setEmployeeLocks(prev => ({
+          ...prev,
+          [empId]: {
+            ...prev[empId],
+            token: tokenObj
+          }
+        }));
+
+        logTimelineEvent(empId, "• JIT Token Generated (MongoDB Persistent)", "Info");
+        return { success: true, token: data.secure_token };
+      }
+    } catch (e) {
+      console.warn("Backend JIT API fallback to local generation:", e);
+    }
+
+    // Local in-memory fallback
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const p1 = Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+    const p2 = Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+    const tokenStr = `JIT-${p1}-${p2}`;
+    const tokenId = `TK-${Math.floor(100000 + Math.random() * 900000)}`;
+    const now = new Date();
+    const expiresAtMs = Date.now() + 3600000;
+    const expiry = new Date(expiresAtMs);
+
+    const tokenObj = {
+      tokenId: tokenId,
+      token: tokenStr,
+      createdAt: Date.now(),
+      expiresAt: expiresAtMs,
+      generatedTime: now.toLocaleTimeString(),
+      expiryTime: expiry.toLocaleTimeString(),
+      generatedBy: authUser?.displayName || 'Admin',
+      employeeName: selectedEmp.full_name,
+      employeeId: empId,
+      riskLevel: 'Critical',
+      score: selectedEmp.current_score || 0,
+      status: 'Active'
+    };
+
+    setEmployeeLocks(prev => ({
+      ...prev,
+      [empId]: {
+        ...prev[empId],
+        token: tokenObj
+      }
+    }));
+
+    logTimelineEvent(empId, "• JIT Token Generated", "Info");
+    return { success: true, token: tokenStr };
+  };
+
+  // Employee Unlock Verification (MongoDB API & Fallback)
+  const handleVerifyJitToken = async (empId, inputVal) => {
+    try {
+      const response = await fetch(`${API_BASE}/jit/tokens/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: inputVal.trim(),
+          employee_id: empId
+        })
+      });
+
+      const data = await response.json();
+      if (data.success) {
+        setEmployeeLocks(prev => ({
+          ...prev,
+          [empId]: {
+            ...prev[empId],
+            status: 'UNLOCKED',
+            token: {
+              ...prev[empId]?.token,
+              status: 'Used',
+              grantedPermissions: data.token?.granted_permissions || []
+            }
+          }
+        }));
+
+        logTimelineEvent(empId, "• Employee Entered Token", "Low");
+        logTimelineEvent(empId, "• Token Verified (MongoDB Security Check)", "Low");
+        logTimelineEvent(empId, "• Employee Access Restored", "Low");
+
+        return { success: true, token: data.token };
+      } else {
+        return { success: false, error: data.error || 'Invalid Token' };
+      }
+    } catch (e) {
+      console.warn("Backend JIT verification fallback:", e);
+    }
+
+    // Local fallback check
+    const currentLock = employeeLocks[empId];
+    if (!currentLock || !currentLock.token) {
+      return { success: false, error: 'Invalid Token' };
+    }
+
+    const tokenObj = currentLock.token;
+    if (tokenObj.status === 'Used') {
+      return { success: false, error: 'Token already used.' };
+    }
+
+    if (inputVal.trim().toUpperCase() !== tokenObj.token) {
+      return { success: false, error: 'Invalid Token' };
+    }
+
+    setEmployeeLocks(prev => ({
+      ...prev,
+      [empId]: {
+        ...prev[empId],
+        status: 'UNLOCKED',
+        token: {
+          ...tokenObj,
+          status: 'Used'
+        }
+      }
+    }));
+
+    logTimelineEvent(empId, "• Employee Entered Token", "Low");
+    logTimelineEvent(empId, "• Token Verified", "Low");
+    logTimelineEvent(empId, "• Employee Access Restored", "Low");
+
+    return { success: true };
+  };
+
+
+  // Render History Chart.js Line Chart with Red Vertical Threshold Line Marker
+  useEffect(() => {
+    try {
+      if (scoreHistory && scoreHistory.length > 0 && chartRef.current) {
+        if (chartInstance.current) {
+          chartInstance.current.destroy();
+        }
+        
+        const ctx = chartRef.current.getContext('2d');
+        const labels = scoreHistory.map(h => (h.timestamp ? h.timestamp.split(' ')[0] : ''));
+        const scores = scoreHistory.map(h => h.score);
+
+        // Custom Plugin for Vertical Red Marker "Critical Threshold Reached"
+        const criticalMarkerPlugin = {
+          id: 'criticalMarkerPlugin',
+          afterDraw: (chart) => {
+            try {
+              const thresholdIdx = scoreHistory.findIndex(h => Number(h.score) <= criticalThreshold);
+              if (thresholdIdx !== -1) {
+                const meta = chart.getDatasetMeta(0);
+                const point = meta.data[thresholdIdx];
+                if (point) {
+                  const { ctx, chartArea } = chart;
+                  const x = point.x;
+
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.moveTo(x, chartArea.top);
+                  ctx.lineTo(x, chartArea.bottom);
+                  ctx.lineWidth = 2;
+                  ctx.setLineDash([4, 4]);
+                  ctx.strokeStyle = '#EF4444';
+                  ctx.stroke();
+
+                  const labelText = 'Critical Threshold Reached';
+                  ctx.font = 'bold 10px sans-serif';
+                  const textWidth = ctx.measureText(labelText).width;
+                  ctx.fillStyle = '#EF4444';
+                  ctx.fillRect(x - textWidth / 2 - 4, chartArea.top + 4, textWidth + 8, 16);
+
+                  ctx.fillStyle = '#FFFFFF';
+                  ctx.textAlign = 'center';
+                  ctx.textBaseline = 'middle';
+                  ctx.fillText(labelText, x, chartArea.top + 12);
+
+                  ctx.restore();
+                }
+              }
+            } catch (err) {
+              console.error("Plugin draw error:", err);
+            }
+          }
+        };
+
+        chartInstance.current = new Chart(ctx, {
+          type: 'line',
+          data: {
+            labels: labels,
+            datasets: [{
+              label: 'Behavior Trust Score',
+              data: scores,
+              borderColor: '#3B82F6',
+              backgroundColor: 'rgba(59, 130, 246, 0.05)',
+              borderWidth: 2,
+              tension: 0.3,
+              fill: true,
+              pointBackgroundColor: '#3B82F6',
+              pointBorderColor: '#090D16',
+              pointHoverRadius: 6,
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+              legend: { display: false },
+              tooltip: {
+                backgroundColor: theme === 'light' ? '#FFFFFF' : '#121826',
+                titleColor: theme === 'light' ? '#0F172A' : '#94A3B8',
+                bodyColor: theme === 'light' ? '#1E293B' : '#F3F4F6',
+                borderColor: theme === 'light' ? '#E2E8F0' : '#1F293D',
+                borderWidth: 1,
+                callbacks: {
+                  label: function(context) {
+                    const idx = context.dataIndex;
+                    const reason = scoreHistory[idx]?.reason || 'Standard update';
+                    return ` Score: ${context.raw} (${reason})`;
+                  }
+                }
+              }
+            },
+            scales: {
+              x: {
+                grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
+                ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
+              },
+              y: {
+                min: 0,
+                max: 100,
+                grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
+                ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
               }
             }
           },
-          scales: {
-            x: {
-              grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
-              ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
-            },
-            y: {
-              min: 0,
-              max: 100,
-              grid: { color: theme === 'light' ? 'rgba(203, 213, 225, 0.6)' : 'rgba(31, 41, 61, 0.2)' },
-              ticks: { color: theme === 'light' ? '#475569' : '#64748B', font: { size: 10 } }
-            }
-          }
-        }
-      });
+          plugins: [criticalMarkerPlugin]
+        });
+      }
+    } catch (e) {
+      console.error('Error rendering Chart.js instance:', e);
     }
-  }, [scoreHistory, theme]);
+  }, [scoreHistory, theme, criticalThreshold]);
+
+  const logTimelineEvent = async (empId, description, severity = 'Low') => {
+    try {
+      const token = localStorage.getItem('garuda_token');
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      
+      const res = await fetch(`${API_BASE}/employees/${empId}/events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          description: description,
+          type: 'jit_sim',
+          severity: severity
+        })
+      });
+      
+      if (res.ok) {
+        if (selectedEmp && selectedEmp.employee_id === empId) {
+          fetchEmployeeDetails(empId);
+        }
+      }
+    } catch (e) {
+      console.error('Error logging JIT timeline event to backend', e);
+    }
+  };
 
   // API Call Implementations
   const fetchHealth = async () => {
@@ -360,6 +774,7 @@ export default function App() {
       if (selectedEmp) {
         await fetchEmployeeDetails(selectedEmp.employee_id);
       }
+      setEmployeeLocks({});
       setAiReport('Demo database successfully reset to standard baseline state.');
     } catch (e) {
       console.error('Database reset failed', e);
@@ -420,9 +835,12 @@ export default function App() {
   };
 
   // Filters calculation
-  const filteredEmployees = employees.filter(emp => {
-    const matchesSearch = emp.full_name.toLowerCase().includes(search.toLowerCase()) || 
-                          emp.employee_id.toLowerCase().includes(search.toLowerCase());
+  const filteredEmployees = (employees || []).filter(emp => {
+    if (!emp) return false;
+    const name = (emp.full_name || '').toLowerCase();
+    const empId = (emp.employee_id || '').toLowerCase();
+    const q = (search || '').toLowerCase();
+    const matchesSearch = name.includes(q) || empId.includes(q);
     const matchesDept = deptFilter === 'All' || deptFilter === 'All Units' || 
                         emp.department === deptFilter || emp.functional_unit === deptFilter || emp.business_unit === deptFilter ||
                         (emp.department && emp.department.endsWith(` - ${deptFilter}`)) ||
@@ -601,7 +1019,7 @@ export default function App() {
               }`}
             >
               <Key className="w-3.5 h-3.5" />
-              Privileged Access (JIT PAM)
+              JIT Security Governance
             </button>
           </div>
 
@@ -640,6 +1058,20 @@ export default function App() {
 
 
 
+            {/* Change Password Button */}
+            <button
+              onClick={() => {
+                setShowChangePassModal(true);
+                setPassErr('');
+                setPassMsg('');
+              }}
+              title="Change Security Password"
+              className="flex items-center gap-1.5 text-xs font-semibold py-2 px-3 border border-blue-500/30 bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 rounded-md transition-all cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Change Password</span>
+            </button>
+
             {/* Logout Action Button */}
             <button
               onClick={handleLogout}
@@ -654,7 +1086,15 @@ export default function App() {
 
         {/* Console Tab Content Split */}
         {activeTab === 'jit_pam' ? (
-          <JitPamDashboard currentUser={authUser} employees={employees} />
+          <JitPamDashboard 
+            selectedEmp={selectedEmp} 
+            criticalThreshold={criticalThreshold}
+            setCriticalThreshold={setCriticalThreshold}
+            employeeLocks={employeeLocks}
+            onGenerateToken={handleGenerateJitToken}
+            onVerifyToken={handleVerifyJitToken}
+            timeline={timeline}
+          />
         ) : (
           /* Layout split pane for Threat Analysis */
           <div className="flex-1 flex overflow-hidden">
@@ -761,9 +1201,10 @@ export default function App() {
                     <p className="text-xs text-gray-500 leading-normal">Inject a mock threat activity pattern to test behavioral detection rules and AI models.</p>
                     
                     <select
-                      className="w-full py-2 px-3 text-xs bg-dark-bg border border-dark-border rounded-md text-gray-300 focus:outline-none focus:border-blue-500"
+                      className="w-full py-2 px-3 text-xs bg-dark-bg border border-dark-border rounded-md text-gray-300 focus:outline-none focus:border-blue-500 disabled:opacity-50"
                       value={selectedScenario}
                       onChange={e => setSelectedScenario(e.target.value)}
+                      disabled={simulating}
                     >
                       <option value="usb_theft">Midnight Login & USB Copy</option>
                       <option value="mass_download">Mass File Download Spike</option>
@@ -971,6 +1412,98 @@ export default function App() {
         )}
 
       </main>
+
+      {/* Change Password Modal Overlay */}
+      {showChangePassModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-fadeIn">
+          <div className="w-full max-w-sm glass rounded-xl border border-dark-border p-6 shadow-2xl relative">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-400">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">Change Security Password</h3>
+                <p className="text-[11px] text-gray-400">Protected with ML-KEM-768 Post-Quantum Encryption</p>
+              </div>
+            </div>
+
+            {passMsg ? (
+              <div className="py-4 text-center space-y-3">
+                <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto animate-bounce" />
+                <p className="text-xs text-gray-200 leading-relaxed">{passMsg}</p>
+              </div>
+            ) : (
+              <form onSubmit={handleChangePasswordSubmit} className="space-y-3.5">
+                {passErr && (
+                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{passErr}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-300 uppercase tracking-wider mb-1">
+                    Current Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="••••••••••••"
+                    value={currPass}
+                    onChange={e => setCurrPass(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-dark-bg border border-dark-border rounded-lg text-gray-100 placeholder-gray-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-300 uppercase tracking-wider mb-1">
+                    New Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="••••••••••••"
+                    value={newPass}
+                    onChange={e => setNewPass(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-dark-bg border border-dark-border rounded-lg text-gray-100 placeholder-gray-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-gray-300 uppercase tracking-wider mb-1">
+                    Confirm New Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="••••••••••••"
+                    value={confirmPass}
+                    onChange={e => setConfirmPass(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-dark-bg border border-dark-border rounded-lg text-gray-100 placeholder-gray-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowChangePassModal(false)}
+                    className="flex-1 py-2 bg-dark-hover border border-dark-border text-gray-300 text-xs rounded-lg font-medium cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={passLoading}
+                    className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  >
+                    {passLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : 'Update Password'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
     </div>
   );

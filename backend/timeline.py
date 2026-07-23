@@ -19,6 +19,8 @@ def get_event_severity(deductions):
         return "Low"
 
 def format_event_description(etype, details, is_anomaly):
+    if details and "custom_description" in details:
+        return details["custom_description"]
     if etype == "logon":
         loc = details.get("location", "HQ Corporate Network")
         dev = details.get("device_id", "Workstation")
@@ -127,7 +129,7 @@ def get_employee_timeline(db, employee_id):
         
         # Check if event is anomalous
         deductions = evaluate_event_deduction(event)
-        is_anomaly = len(deductions) > 0
+        is_anomaly = len(deductions) > 0 or details.get("severity") in ["High", "Critical"]
         desc = format_event_description(etype, details, is_anomaly)
         ts_str = ts.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -154,7 +156,7 @@ def get_employee_timeline(db, employee_id):
             "type": etype,
             "source_dataset": event.get("source_dataset", f"{etype}.csv"),
             "description": desc,
-            "severity": get_event_severity(deductions),
+            "severity": details.get("severity") or get_event_severity(deductions),
             "is_anomaly": is_anomaly,
             "collapsed": False,
             "count": 1

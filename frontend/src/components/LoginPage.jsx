@@ -125,19 +125,50 @@ export default function LoginPage({ onLoginSuccess, theme = 'dark', onToggleThem
         });
 
       } else {
-        // Local Demo Mode Auth Handler
-        await new Promise(resolve => setTimeout(resolve, 800)); // Simulate network latency
-
-        if (trimmedEmail.toLowerCase() === DEMO_EMAIL.toLowerCase() && password === DEMO_PASSWORD) {
-          setFailedAttempts(0);
-          onLoginSuccess({
-            uid: 'demo-admin-uid-101',
-            email: DEMO_EMAIL,
-            displayName: 'Lead Security Administrator',
-            role: DEMO_ROLE
+        // Connect to GarudaAI MongoDB Authentication API
+        try {
+          const response = await fetch('http://localhost:5000/api/auth/login', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ email: trimmedEmail, password })
           });
-        } else {
-          throw { code: 'auth/invalid-credential' };
+
+          const data = await response.json();
+
+          if (response.ok && data.success) {
+            setFailedAttempts(0);
+            if (data.token) {
+              localStorage.setItem('garuda_token', data.token);
+              localStorage.setItem('garuda_user', JSON.stringify(data.user));
+            }
+            onLoginSuccess(data.user);
+            return;
+          } else {
+            if (data.account_locked) {
+              setLockoutTimeLeft(60);
+            }
+            throw new Error(data.error || 'Invalid credentials. Please verify your email and password.');
+          }
+        } catch (fetchErr) {
+          // If server returned a business logic error (e.g. invalid credentials, locked account)
+          if (fetchErr.message && !fetchErr.message.includes('Failed to fetch')) {
+            throw fetchErr;
+          }
+          // Offline fallback when backend API is unreachable
+          if (trimmedEmail.toLowerCase() === DEMO_EMAIL.toLowerCase() && password === DEMO_PASSWORD) {
+            setFailedAttempts(0);
+            onLoginSuccess({
+              uid: 'demo-admin-uid-101',
+              email: DEMO_EMAIL,
+              displayName: 'Lead Security Administrator',
+              role: DEMO_ROLE
+            });
+            return;
+          } else {
+            throw new Error('Invalid credentials. Please verify your email and password.');
+          }
         }
       }
     } catch (err) {
@@ -151,22 +182,7 @@ export default function LoginPage({ onLoginSuccess, theme = 'dark', onToggleThem
         setLockoutTimeLeft(30); // 30-second cooldown
         triggerErrorShake('Too many failed attempts. Security portal locked for 30 seconds.');
       } else {
-        // Map raw Firebase error codes to human-readable security notifications
-        let message = 'Authentication failed. Please verify your credentials.';
-        const code = err.code || '';
-
-        if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
-          message = 'Invalid credentials. Please verify your email and password.';
-        } else if (code === 'auth/user-not-found') {
-          message = 'No active security account found for this email address.';
-        } else if (code === 'auth/too-many-requests') {
-          message = 'Access restricted by server due to excessive attempts. Try again later.';
-        } else if (code === 'auth/network-request-failed') {
-          message = 'Network connectivity lost. Unable to contact authentication server.';
-        } else if (code === 'auth/user-disabled') {
-          message = 'This security account has been disabled by a system administrator.';
-        }
-
+        const message = err.message || 'Authentication failed. Please verify your credentials.';
         triggerErrorShake(message);
       }
     } finally {

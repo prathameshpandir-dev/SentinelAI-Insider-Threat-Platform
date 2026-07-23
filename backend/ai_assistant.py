@@ -1,5 +1,6 @@
 import os
 import sys
+import traceback
 from datetime import datetime
 from pymongo import MongoClient
 
@@ -8,29 +9,19 @@ try:
 except ImportError:
     from timeline import get_employee_timeline
 
-# Attempt to configure Gemini generative AI
-gemini_available = False
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+try:
+    from backend.gemini_client import gemini_service, validate_gemini_environment, get_gemini_api_key
+except ImportError:
+    from gemini_client import gemini_service, validate_gemini_environment, get_gemini_api_key
 
-# If not in env, check .env file manually
-if not GEMINI_API_KEY and os.path.exists(".env"):
-    with open(".env", "r") as f:
-        for line in f:
-            if "=" in line and not line.startswith("#"):
-                key, val = line.strip().split("=", 1)
-                if key.strip() == "GEMINI_API_KEY":
-                    GEMINI_API_KEY = val.strip().strip('"').strip("'")
-
-if GEMINI_API_KEY:
-    try:
-        import google.generativeai as genai
-        genai.configure(api_key=GEMINI_API_KEY)
-        gemini_available = True
-        print("Gemini API configured successfully.")
-    except Exception as e:
-        print("Warning: Failed to import or configure google-generativeai:", e)
+# Check environment validity
+is_gemini_valid, _env_diag = validate_gemini_environment()
+gemini_available = is_gemini_valid
+if gemini_available:
+    print("Gemini API configured successfully via google-genai SDK.")
 else:
-    print("Warning: GEMINI_API_KEY not found in environment. Using rule-based fallback for AI Assistant.")
+    print("Warning: GEMINI_API_KEY or network/validation check failed. Using rule-based fallback for AI Assistant.")
+
 
 def clean_dept(dept_str):
     if not dept_str:
@@ -168,8 +159,6 @@ def generate_ai_explanation(db, alert_id):
 
     # 3. Call Gemini generative model
     try:
-        model = genai.GenerativeModel('gemini-1.5-flash')
-        
         prompt = f"""
 You are GarudaAI, an elite AI Cyber Security Incident Response Investigator. 
 Analyze the following security alert and employee profile behavior timeline to write an investigation report.
@@ -202,19 +191,23 @@ Detail 3 to 4 immediate, actionable mitigation steps for the security operations
 
 Keep the explanation grounded strictly in the provided event logs. Do not fabricate file names, email domains, or locations not present in the logs.
 """
-        response = model.generate_content(prompt)
-        explanation = response.text
+        explanation = gemini_service.generate_content(prompt)
         
         # Save to cache
         db.alerts.update_one({"alert_id": alert_id}, {"$set": {"ai_explanation": explanation}})
         return explanation
         
     except Exception as e:
-        print(f"Warning: Gemini API call failed, falling back to rule-based: {e}")
+        exc_type, exc_val, exc_tb = sys.exc_info()
+        tb_str = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        file_name = exc_tb.tb_frame.f_code.co_filename if exc_tb else "ai_assistant.py"
+        line_no = exc_tb.tb_lineno if exc_tb else 0
+        print(f"Warning: Gemini API call failed at {file_name}:{line_no}, falling back to rule-based: {e}\nFull Traceback:\n{tb_str}")
+        
         explanation = get_rule_based_fallback(employee, alert)
-        # We don't cache database writes on temporary API errors, or we can cache to prevent spamming
         db.alerts.update_one({"alert_id": alert_id}, {"$set": {"ai_explanation": explanation}})
         return explanation
+
 
 def generate_employee_investigation_report(db, employee_id):
     """

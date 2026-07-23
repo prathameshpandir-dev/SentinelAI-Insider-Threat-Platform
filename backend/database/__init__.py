@@ -13,6 +13,7 @@ from .auth_db import (
     lock_account,
     unlock_account,
     verify_user_password,
+    change_user_password,
     serialize_user
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "lock_account",
     "unlock_account",
     "verify_user_password",
+    "change_user_password",
     "serialize_user"
 ]

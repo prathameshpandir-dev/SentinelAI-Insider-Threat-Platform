@@ -32,8 +32,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
     from backend.db_client import get_db
+    from backend.security.password_service import encrypt_password, verify_pqc_password, decrypt_password
 except ImportError:
     from db_client import get_db
+    from security.password_service import encrypt_password, verify_pqc_password, decrypt_password
 
 # Set up module logger
 logger = logging.getLogger("garudaai.auth_db")
@@ -57,7 +59,7 @@ def serialize_user(user_doc, include_password=False):
     Converts a MongoDB user document into a JSON-serializable dictionary.
     
     :param user_doc: Dict or MongoDB document.
-    :param include_password: If False (default), strips hashed password for security.
+    :param include_password: If False (default), strips password & private_key for security.
     :return: Clean JSON-serializable dictionary.
     """
     if not user_doc:
@@ -65,7 +67,7 @@ def serialize_user(user_doc, include_password=False):
 
     clean_doc = {}
     for key, val in user_doc.items():
-        if key == "password" and not include_password:
+        if key in ["password", "private_key"] and not include_password:
             continue
         if isinstance(val, ObjectId):
             clean_doc[key] = str(val)
@@ -127,14 +129,14 @@ def init_auth_db(db=None):
 
 def create_user(full_name, email, employee_id, department, role, password, is_active=True, db=None):
     """
-    Creates a new user document in the 'users' collection.
+    Creates a new user document in the 'users' collection using ML-KEM-768 PQC Encryption.
 
     :param full_name: User's full name (str).
     :param email: Unique email address (str).
     :param employee_id: Unique employee ID (str).
     :param department: Department name (str).
     :param role: System/Org role (str).
-    :param password: Plain-text or pre-hashed password string.
+    :param password: Plain-text password string.
     :param is_active: Initial account status (bool, default True).
     :param db: Database instance (optional).
     :return: JSON response dictionary containing created user metadata or error details.
@@ -157,11 +159,12 @@ def create_user(full_name, email, employee_id, department, role, password, is_ac
     clean_email = email.strip().lower()
     clean_emp_id = str(employee_id).strip()
 
-    # Hash password if not already hashed (werkzeug hashes start with pbkdf2: or scrypt:)
-    if not (password.startswith("pbkdf2:") or password.startswith("scrypt:")):
-        hashed_password = generate_password_hash(password)
-    else:
-        hashed_password = password
+    # Post-Quantum Cryptography Encryption Workflow (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)
+    try:
+        pqc_payload = encrypt_password(password)
+    except Exception as e:
+        logger.error(f"PQC Password Encryption error for {clean_email}: {e}", exc_info=True)
+        return {"success": False, "error": f"Quantum password encryption failed: {str(e)}"}
 
     now = datetime.now(timezone.utc)
 
@@ -171,7 +174,13 @@ def create_user(full_name, email, employee_id, department, role, password, is_ac
         "employee_id": clean_emp_id,
         "department": str(department).strip(),
         "role": str(role).strip(),
-        "password": hashed_password,
+        "password": pqc_payload["encrypted_password"],
+        "encrypted_password": pqc_payload["encrypted_password"],
+        "nonce": pqc_payload["nonce"],
+        "authentication_tag": pqc_payload["authentication_tag"],
+        "encapsulated_secret": pqc_payload["encapsulated_secret"],
+        "private_key": pqc_payload["private_key"],
+        "algorithm": pqc_payload["algorithm"],
         "created_at": now,
         "last_login": None,
         "is_active": bool(is_active),
@@ -532,18 +541,100 @@ def unlock_account(identifier, db=None):
         return {"success": False, "error": f"Internal server error: {str(e)}"}
 
 
-def verify_user_password(stored_password_hash, candidate_password):
+def verify_user_password(user_or_hash, candidate_password):
     """
-    Verifies a plain-text password against a stored hashed password.
+    Verifies a candidate plain-text password against a stored PQC encrypted payload or legacy hash.
 
-    :param stored_password_hash: The hashed password from user document.
+    :param user_or_hash: Dict containing user PQC document fields or legacy string hash.
     :param candidate_password: Plain-text password provided during login.
     :return: bool (True if match, False otherwise).
     """
-    if not stored_password_hash or not candidate_password:
+    if not user_or_hash or not candidate_password:
         return False
+
     try:
-        return check_password_hash(stored_password_hash, candidate_password)
+        # If user_or_hash is a dictionary containing user fields
+        if isinstance(user_or_hash, dict):
+            if "encapsulated_secret" in user_or_hash and "private_key" in user_or_hash:
+                return verify_pqc_password(user_or_hash, candidate_password)
+            
+            stored_hash = user_or_hash.get("password") or user_or_hash.get("encrypted_password")
+            if stored_hash:
+                if isinstance(stored_hash, str) and (stored_hash.startswith("pbkdf2:") or stored_hash.startswith("scrypt:")):
+                    return check_password_hash(stored_hash, candidate_password)
+                return verify_pqc_password(user_or_hash, candidate_password)
+            return False
+
+        # If user_or_hash is a legacy password hash string
+        if isinstance(user_or_hash, str):
+            if user_or_hash.startswith("pbkdf2:") or user_or_hash.startswith("scrypt:"):
+                return check_password_hash(user_or_hash, candidate_password)
+            return False
+
+        return False
     except Exception as e:
         logger.error(f"Error during password verification: {e}")
         return False
+
+
+def change_user_password(identifier, current_password, new_password, db=None):
+    """
+    Changes a user's password after verifying their current password,
+    encrypting the new password using ML-KEM-768 PQC encryption.
+
+    :param identifier: Email address, employee ID, or user ObjectId.
+    :param current_password: User's existing plain-text password.
+    :param new_password: New plain-text password.
+    :param db: Database instance (optional).
+    :return: JSON response dictionary.
+    """
+    target_db = _resolve_db(db)
+    query = _build_user_query(identifier)
+
+    if not current_password or not new_password:
+        return {"success": False, "error": "Both current_password and new_password are required."}
+
+    if len(new_password) < 6:
+        return {"success": False, "error": "New password must be at least 6 characters long."}
+
+    try:
+        user_doc = target_db.users.find_one(query)
+        if not user_doc:
+            logger.warning(f"change_user_password failed: User '{identifier}' not found.")
+            return {"success": False, "error": f"User '{identifier}' not found."}
+
+        # Verify current password
+        if not verify_user_password(user_doc, current_password):
+            logger.warning(f"change_user_password failed for '{identifier}': Invalid current password.")
+            return {"success": False, "error": "Current password is incorrect."}
+
+        # Encrypt new password using ML-KEM-768 + HKDF-SHA256 + AES-256-GCM
+        pqc_payload = encrypt_password(new_password)
+
+        update_fields = {
+            "password": pqc_payload["encrypted_password"],
+            "encrypted_password": pqc_payload["encrypted_password"],
+            "nonce": pqc_payload["nonce"],
+            "authentication_tag": pqc_payload["authentication_tag"],
+            "encapsulated_secret": pqc_payload["encapsulated_secret"],
+            "private_key": pqc_payload["private_key"],
+            "algorithm": pqc_payload["algorithm"],
+            "failed_login_attempts": 0
+        }
+
+        target_db.users.update_one(query, {"$set": update_fields})
+        logger.info(f"Password changed successfully for user '{identifier}' with Post-Quantum Protection.")
+
+        return {
+            "success": True,
+            "message": "Password changed successfully with Post-Quantum Cryptographic Protection."
+        }
+
+    except PyMongoError as pme:
+        logger.error(f"Database error in change_user_password({identifier}): {pme}", exc_info=True)
+        return {"success": False, "error": f"Database update error: {str(pme)}"}
+
+    except Exception as e:
+        logger.error(f"Unexpected error in change_user_password({identifier}): {e}", exc_info=True)
+        return {"success": False, "error": f"Internal server error: {str(e)}"}
+

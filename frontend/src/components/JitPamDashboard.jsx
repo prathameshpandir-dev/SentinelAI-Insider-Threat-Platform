@@ -1,597 +1,1337 @@
 import React, { useState, useEffect } from 'react';
 import { 
-  Key, 
-  ShieldAlert, 
-  ShieldCheck, 
-  Clock, 
-  AlertTriangle, 
-  RefreshCw, 
-  Plus, 
-  CheckCircle2, 
-  XCircle, 
-  Lock, 
-  UserCheck, 
-  Zap,
-  Activity,
-  FileText,
-  User,
-  Power
+  ShieldAlert, ShieldCheck, Clock, AlertTriangle, Lock, Key, Sliders, 
+  CheckCircle2, Activity, User, Copy, Check, AlertCircle, Terminal, RefreshCw,
+  Search, Filter, PlusCircle, Eye, XCircle, ChevronRight, BarChart3, Database,
+  Settings, Layers, Users, FileText, Cpu, AlertOctagon, History, Shield, Zap
 } from 'lucide-react';
+
+const ALL_PERMISSIONS = [
+  "Dashboard",
+  "Employee List",
+  "Investigations",
+  "AI Investigation",
+  "Reports",
+  "Analytics",
+  "Activity Timeline",
+  "Trust Score",
+  "Alerts",
+  "User Management",
+  "Settings",
+  "Export Data",
+  "Audit Logs",
+  "Model Management",
+  "Dataset Upload",
+  "System Configuration"
+];
+
+const PRESET_DURATIONS = [
+  "15 Minutes",
+  "30 Minutes",
+  "1 Hour",
+  "2 Hours",
+  "4 Hours",
+  "8 Hours",
+  "12 Hours",
+  "24 Hours",
+  "Custom Duration"
+];
 
 const API_BASE = 'http://localhost:5000/api';
 
-const RESOURCES = [
-  "Customer Database",
-  "Payroll Records",
-  "Financial Reports",
-  "Core Banking APIs",
-  "Admin Dashboard",
-  "Transaction Logs"
-];
+const fetchJitApi = async (endpoint, options = {}) => {
+  const cleanEndpoint = endpoint.startsWith('/') ? endpoint : '/' + endpoint;
+  const primaryUrl = `${API_BASE}${cleanEndpoint}`;
+  const relativeUrl = `/api${cleanEndpoint}`;
 
-const DURATIONS = [5, 10, 15, 30, 60];
+  let res;
+  let networkErr;
 
-export default function JitPamDashboard({ currentUser, employees = [] }) {
-  // PAM State
-  const [metrics, setMetrics] = useState(null);
-  const [tokens, setTokens] = useState([]);
-  const [loading, setLoading] = useState(true);
+  try {
+    res = await fetch(primaryUrl, options);
+  } catch (e1) {
+    try {
+      res = await fetch(relativeUrl, options);
+    } catch (e2) {
+      networkErr = e1.message || e2.message || 'Connection refused';
+      throw new Error(`[Network Connection Error] Unable to connect to backend server at ${primaryUrl} or ${relativeUrl} (${networkErr}). Please verify Flask server (app.py) is running on port 5000.`);
+    }
+  }
 
-  // Request Modal State
-  const [showRequestModal, setShowRequestModal] = useState(false);
-  const [selectedEmpId, setSelectedEmpId] = useState(employees[0]?.employee_id || 'EMP032');
-  const [selectedResource, setSelectedResource] = useState(RESOURCES[0]);
-  const [purpose, setPurpose] = useState('');
-  const [justification, setJustification] = useState('');
-  const [duration, setDuration] = useState(15);
-  const [submitting, setSubmitting] = useState(false);
-  const [requestResult, setRequestResult] = useState(null);
+  if (!res.ok) {
+    let message = '';
+    try {
+      const rawText = await res.text();
+      try {
+        const errJson = JSON.parse(rawText);
+        message = errJson.error || errJson.message || JSON.stringify(errJson);
+      } catch (parseErr) {
+        message = rawText;
+      }
+    } catch (readErr) {
+      message = res.statusText;
+    }
+    throw new Error(`[HTTP ${res.status} ${res.statusText}] ${message || 'Server Error'}`);
+  }
 
-  // Action Loading State
-  const [actionLoadingId, setActionLoadingId] = useState(null);
+  return await res.json();
+};
 
-  // Timer Tick State for Live Token Countdown
-  const [nowTime, setNowTime] = useState(Date.now());
+export default function JitPamDashboard({ 
+  selectedEmp, 
+  criticalThreshold = 30, 
+  setCriticalThreshold,
+  employeeLocks = {},
+  onGenerateToken,
+  onVerifyToken,
+  timeline = []
+}) {
+  // Navigation sub-tabs inside JIT Command Center
+  const [activeSubTab, setActiveSubTab] = useState('overview'); // 'overview', 'issue', 'tokens', 'audit_logs'
+
+  // Threshold config
+  const [tempThreshold, setTempThreshold] = useState(criticalThreshold);
+  const [savedMsg, setSavedMsg] = useState('');
+
+  // Token unlock verification state
+  const [tokenInput, setTokenInput] = useState('');
+  const [verifyErr, setVerifyErr] = useState('');
+  const [verifySuccess, setVerifySuccess] = useState(false);
+  const [copiedToken, setCopiedToken] = useState('');
+
+  // Issue JIT Token Form State
+  const [issueAccessType, setIssueAccessType] = useState('Full Access'); // 'Full Access' | 'Limited Access'
+  const [selectedPermissions, setSelectedPermissions] = useState([...ALL_PERMISSIONS]);
+  const [selectedDurationPreset, setSelectedDurationPreset] = useState('1 Hour');
+  const [customDays, setCustomDays] = useState(0);
+  const [customHours, setCustomHours] = useState(1);
+  const [customMinutes, setCustomMinutes] = useState(0);
+  const [customSeconds, setCustomSeconds] = useState(0);
+  const [issuing, setIssuing] = useState(false);
+  const [issueError, setIssueError] = useState('');
+  const [newlyIssuedToken, setNewlyIssuedToken] = useState(null);
+
+  // DB persistent tokens list & audit logs state
+  const [dbTokens, setDbTokens] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [stats, setStats] = useState({
+    total_tokens: 0,
+    active_tokens: 0,
+    expired_tokens: 0,
+    revoked_tokens: 0,
+    average_session_duration_minutes: 0,
+    recently_issued: [],
+    recently_used: [],
+    permission_distribution: {}
+  });
+  const [loadingDb, setLoadingDb] = useState(false);
+
+  // Search and Filter controls
+  const [statusFilter, setStatusFilter] = useState('All');
+  const [tokenSearchQuery, setTokenSearchQuery] = useState('');
+  const [auditEventFilter, setAuditEventFilter] = useState('All');
+  const [auditSearchQuery, setAuditSearchQuery] = useState('');
+
+  // Action Modals State
+  const [selectedTokenDetails, setSelectedTokenDetails] = useState(null);
+  const [extendModalToken, setExtendModalToken] = useState(null);
+  const [extendMinutes, setExtendMinutes] = useState(30);
+  const [revokeModalToken, setRevokeModalToken] = useState(null);
+  const [revokeReason, setRevokeReason] = useState('Admin Manual Revocation');
+  const [actionLoading, setActionLoading] = useState(false);
+  const [actionMsg, setActionMsg] = useState('');
+
+  const currentLock = selectedEmp ? (employeeLocks[selectedEmp.employee_id] || { status: 'NORMAL', countdown: 30, lockTime: null, token: null }) : { status: 'NORMAL', countdown: 30, lockTime: null, token: null };
+  const lockStatus = currentLock.status;
+  const countdown = currentLock.countdown;
+
+  // Fetch MongoDB Persistent JIT Tokens & Audit Logs
+  const fetchJitData = async () => {
+    setLoadingDb(true);
+    try {
+      const [tokData, logData, statData] = await Promise.all([
+        fetchJitApi('/jit/tokens'),
+        fetchJitApi('/jit/audit-logs'),
+        fetchJitApi('/jit/dashboard/stats')
+      ]);
+
+      if (tokData.success) setDbTokens(tokData.tokens || []);
+      if (logData.success) setAuditLogs(logData.audit_logs || []);
+      if (statData.success) setStats(statData.stats || {});
+    } catch (e) {
+      console.error("Error fetching JIT persistent data:", e);
+    } finally {
+      setLoadingDb(false);
+    }
+  };
 
   useEffect(() => {
-    fetchPamData();
-    const interval = setInterval(() => {
-      setNowTime(Date.now());
-    }, 1000);
+    fetchJitData();
+    const interval = setInterval(fetchJitData, 15000);
     return () => clearInterval(interval);
   }, []);
 
-  const fetchPamData = async () => {
-    setLoading(true);
-    try {
-      const [mRes, tRes] = await Promise.all([
-        fetch(`${API_BASE}/pam/metrics`),
-        fetch(`${API_BASE}/pam/tokens`)
-      ]);
-      const mData = await mRes.json();
-      const tData = await tRes.json();
-      setMetrics(mData);
-      setTokens(tData);
-    } catch (e) {
-      console.error("Error fetching PAM data", e);
-    } finally {
-      setLoading(false);
+  // Update selected permissions when Access Type toggles
+  useEffect(() => {
+    if (issueAccessType === 'Full Access') {
+      setSelectedPermissions([...ALL_PERMISSIONS]);
     }
-  };
+  }, [issueAccessType]);
 
-  const handleCreateRequest = async (e) => {
+  const handleSaveThreshold = (e) => {
     e.preventDefault();
-    if (!justification.trim() || submitting) return;
-
-    setSubmitting(true);
-    setRequestResult(null);
-
-    try {
-      const res = await fetch(`${API_BASE}/pam/request`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          employee_id: selectedEmpId,
-          resource: selectedResource,
-          purpose: purpose || 'System Access Request',
-          justification: justification,
-          duration_minutes: duration
-        })
-      });
-      const data = await res.json();
-      setRequestResult(data);
-      await fetchPamData();
-    } catch (e) {
-      console.error("Error submitting JIT request", e);
-    } finally {
-      setSubmitting(false);
+    const val = Number(tempThreshold);
+    if (!isNaN(val) && val >= 10 && val <= 80) {
+      setCriticalThreshold(val);
+      setSavedMsg(`Threshold set to ${val}`);
+      setTimeout(() => setSavedMsg(''), 2500);
     }
   };
 
-  const handleApproveReject = async (tokenId, action) => {
-    setActionLoadingId(tokenId);
+  const handleCopyText = (text) => {
+    navigator.clipboard.writeText(text);
+    setCopiedToken(text);
+    setTimeout(() => setCopiedToken(''), 2000);
+  };
+
+  const handleVerify = async (e) => {
+    e.preventDefault();
+    setVerifyErr('');
+    setVerifySuccess(false);
+
+    if (!tokenInput.trim()) {
+      setVerifyErr('Token string cannot be empty');
+      return;
+    }
+
     try {
-      await fetch(`${API_BASE}/pam/approve`, {
+      const data = await fetchJitApi('/jit/tokens/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token_id: tokenId,
-          approver_id: currentUser?.email || 'ADMIN_USER',
-          approver_role: currentUser?.role || 'admin',
-          action: action
+          token: tokenInput.trim(),
+          employee_id: selectedEmp?.employee_id
         })
       });
-      await fetchPamData();
-    } catch (e) {
-      console.error("Error processing approval", e);
-    } finally {
-      setActionLoadingId(null);
+
+      if (data.success) {
+        setVerifySuccess(true);
+        setTokenInput('');
+        if (onVerifyToken && selectedEmp) {
+          onVerifyToken(selectedEmp.employee_id, tokenInput.trim());
+        }
+        fetchJitData();
+      } else {
+        setVerifyErr(data.error || 'Token Verification Failed');
+      }
+    } catch (err) {
+      setVerifyErr(err.message || 'Failed to connect to verification server');
     }
   };
 
-  const handleRevokeToken = async (tokenId) => {
-    if (!window.confirm(`Emergency Kill-Switch: Are you sure you want to instantly revoke token ${tokenId}?`)) return;
-    setActionLoadingId(tokenId);
+  const togglePermission = (perm) => {
+    if (selectedPermissions.includes(perm)) {
+      setSelectedPermissions(selectedPermissions.filter(p => p !== perm));
+    } else {
+      setSelectedPermissions([...selectedPermissions, perm]);
+    }
+  };
+
+  const handleIssueTokenSubmit = async (e) => {
+    e.preventDefault();
+    if (!selectedEmp) {
+      setIssueError("Please select an employee from the workspace first.");
+      return;
+    }
+
+    if (issueAccessType === 'Limited Access' && selectedPermissions.length === 0) {
+      setIssueError("Please select at least one permission scope for Limited Access.");
+      return;
+    }
+
+    setIssuing(true);
+    setIssueError('');
+
     try {
-      await fetch(`${API_BASE}/pam/revoke`, {
+      const payload = {
+        employee_id: selectedEmp.employee_id,
+        employee_name: selectedEmp.full_name,
+        department: selectedEmp.functional_unit || selectedEmp.department || 'SOC Division',
+        admin_id: 'GAR-0001',
+        admin_name: 'Lead Security Administrator',
+        access_type: issueAccessType,
+        granted_permissions: issueAccessType === 'Full Access' ? ALL_PERMISSIONS : selectedPermissions,
+        preset_duration: selectedDurationPreset,
+        custom_duration: selectedDurationPreset === 'Custom Duration' ? {
+          days: Number(customDays),
+          hours: Number(customHours),
+          minutes: Number(customMinutes),
+          seconds: Number(customSeconds)
+        } : null
+      };
+
+      const data = await fetchJitApi('/jit/tokens/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (data.success) {
+        setNewlyIssuedToken({
+          ...data.token,
+          secure_token: data.secure_token
+        });
+        if (onGenerateToken) {
+          onGenerateToken(selectedEmp.employee_id);
+        }
+        fetchJitData();
+      } else {
+        setIssueError(data.error || 'Failed to issue token');
+      }
+    } catch (err) {
+      setIssueError(err.message || 'Error while issuing JIT token');
+    } finally {
+      setIssuing(false);
+    }
+  };
+
+  const handleRevokeConfirm = async () => {
+    if (!revokeModalToken) return;
+    setActionLoading(true);
+    try {
+      const data = await fetchJitApi(`/jit/tokens/${revokeModalToken.token_id}/revoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token_id: tokenId,
-          revoker_id: currentUser?.email || 'SECURITY_ADMIN',
-          revoker_role: currentUser?.role || 'admin',
-          reason: 'Emergency Administrative Kill-Switch Executed'
+          admin_id: 'GAR-0001',
+          admin_name: 'Lead Security Administrator',
+          reason: revokeReason
         })
       });
-      await fetchPamData();
+      if (data.success) {
+        setRevokeModalToken(null);
+        fetchJitData();
+      } else {
+        setActionMsg(data.error || 'Revocation failed');
+      }
     } catch (e) {
-      console.error("Error revoking token", e);
+      setActionMsg(e.message || 'Error calling revocation API');
     } finally {
-      setActionLoadingId(null);
+      setActionLoading(false);
     }
   };
 
-  // Helper: Live Time Remaining Calculator
-  const getTimeRemaining = (expiryStr) => {
-    if (!expiryStr) return null;
-    const expDate = new Date(expiryStr).getTime();
-    const diff = expDate - nowTime;
-    if (diff <= 0) return '00:00';
-    const mins = Math.floor(diff / 60000);
-    const secs = Math.floor((diff % 60000) / 1000);
-    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  const handleExtendConfirm = async () => {
+    if (!extendModalToken) return;
+    setActionLoading(true);
+    try {
+      const data = await fetchJitApi(`/jit/tokens/${extendModalToken.token_id}/extend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          additional_minutes: Number(extendMinutes),
+          admin_id: 'GAR-0001',
+          admin_name: 'Lead Security Administrator'
+        })
+      });
+      if (data.success) {
+        setExtendModalToken(null);
+        fetchJitData();
+      } else {
+        setActionMsg(data.error || 'Extension failed');
+      }
+    } catch (e) {
+      setActionMsg('Error extending expiry');
+    } finally {
+      setActionLoading(false);
+    }
   };
 
-  const activeTokens = tokens.filter(t => t.status === 'active');
-  const pendingTokens = tokens.filter(t => t.status === 'pending');
+  // Filtered lists for Admin Table & Audit Logs
+  const filteredTokens = dbTokens.filter(t => {
+    const matchesStatus = statusFilter === 'All' || t.status === statusFilter;
+    const matchesSearch = !tokenSearchQuery || (
+      (t.token_id && t.token_id.toLowerCase().includes(tokenSearchQuery.toLowerCase())) ||
+      (t.employee_id && t.employee_id.toLowerCase().includes(tokenSearchQuery.toLowerCase())) ||
+      (t.employee_name && t.employee_name.toLowerCase().includes(tokenSearchQuery.toLowerCase())) ||
+      (t.admin_name && t.admin_name.toLowerCase().includes(tokenSearchQuery.toLowerCase()))
+    );
+    return matchesStatus && matchesSearch;
+  });
+
+  const filteredLogs = auditLogs.filter(l => {
+    const matchesEvent = auditEventFilter === 'All' || l.event_type === auditEventFilter;
+    const empName = l.employee?.name || '';
+    const empId = l.employee?.id || '';
+    const adminName = l.admin?.name || '';
+    const notes = l.notes || '';
+    const matchesSearch = !auditSearchQuery || (
+      l.token_id?.toLowerCase().includes(auditSearchQuery.toLowerCase()) ||
+      empName.toLowerCase().includes(auditSearchQuery.toLowerCase()) ||
+      empId.toLowerCase().includes(auditSearchQuery.toLowerCase()) ||
+      adminName.toLowerCase().includes(auditSearchQuery.toLowerCase()) ||
+      notes.toLowerCase().includes(auditSearchQuery.toLowerCase())
+    );
+    return matchesEvent && matchesSearch;
+  });
 
   return (
-    <div className="flex-1 flex flex-col overflow-y-auto p-6 space-y-6 bg-dark-bg text-gray-200">
+    <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-[#090D16] text-gray-200 font-sans">
       
-      {/* Top Header Console Bar */}
-      <div className="flex justify-between items-center">
-        <div>
-          <div className="flex items-center gap-2">
-            <Key className="w-6 h-6 text-blue-500 animate-pulse" />
-            <h1 className="text-xl font-bold text-white tracking-wide">
-              Just-in-Time (JIT) Privileged Access Management
-            </h1>
-            <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-blue-500/10 text-blue-400 border border-blue-500/20 font-mono">
-              Zero-Standing-Privilege (ZSP) Active
-            </span>
+      {/* Header Card */}
+      <div className="glass p-6 rounded-xl border border-dark-border flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-dark-card/40 backdrop-blur-md">
+        <div className="flex items-center gap-4">
+          <div className={`p-3.5 rounded-xl border ${
+            lockStatus === 'LOCKED' 
+              ? 'bg-rose-500/10 border-rose-500/30 text-rose-400' 
+              : lockStatus === 'WARNING' 
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-400 animate-pulse'
+                : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+          }`}>
+            {lockStatus === 'LOCKED' ? (
+              <Lock className="w-8 h-8" />
+            ) : lockStatus === 'WARNING' ? (
+              <ShieldAlert className="w-8 h-8 animate-bounce" />
+            ) : (
+              <ShieldCheck className="w-8 h-8" />
+            )}
           </div>
-          <p className="text-xs text-gray-400 mt-1">
-            Time-boxed temporary access tokens dynamically granted via AI Risk & Behavior Trust Engine evaluations.
-          </p>
+          <div>
+            <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-3">
+              JIT Enterprise Security Command
+              <span className="text-xs bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded font-mono font-semibold">
+                MongoDB Persistent Edition
+              </span>
+            </h1>
+            <p className="text-xs text-gray-400 mt-1">
+              Zero-Trust Just-In-Time access governance. Configurable scope permissions, expiration timers, cryptographically hashed tokens, and permanent audit logs.
+            </p>
+          </div>
         </div>
 
+        {/* Global lock badge & Refresh */}
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={fetchJitData} 
+            title="Refresh JIT Data"
+            className="p-2 bg-dark-hover hover:bg-gray-800 text-gray-400 hover:text-white rounded-lg border border-dark-border transition-all"
+          >
+            <RefreshCw className={`w-4 h-4 ${loadingDb ? 'animate-spin text-blue-400' : ''}`} />
+          </button>
+          {lockStatus === 'WARNING' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-amber-500/20 text-amber-400 border border-amber-500/40 rounded-full animate-pulse">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              MITIGATION WARNING ({countdown}s)
+            </span>
+          )}
+          {lockStatus === 'LOCKED' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40 rounded-full animate-pulse">
+              <Lock className="w-3.5 h-3.5" />
+              WORKSTATION SECURED
+            </span>
+          )}
+          {lockStatus === 'UNLOCKED' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 rounded-full">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              JIT ACCESS ACTIVE
+            </span>
+          )}
+          {lockStatus === 'NORMAL' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-blue-500/20 text-blue-400 border border-blue-500/40 rounded-full">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              MONITORING ACTIVE
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-Navigation Tabs */}
+      <div className="flex border-b border-dark-border/80 gap-2">
         <button
-          onClick={() => {
-            setShowRequestModal(true);
-            setRequestResult(null);
-            setJustification('');
-            setPurpose('');
-          }}
-          className="flex items-center gap-2 py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-lg shadow-blue-600/20 cursor-pointer"
+          onClick={() => setActiveSubTab('overview')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all border-b-2 cursor-pointer ${
+            activeSubTab === 'overview'
+              ? 'border-blue-500 text-blue-400 bg-blue-500/10'
+              : 'border-transparent text-gray-400 hover:text-gray-200 hover:bg-dark-hover'
+          }`}
         >
-          <Plus className="w-4 h-4" />
-          Request Privileged Access
+          <Activity className="w-4 h-4" />
+          Overview & Unlock
+        </button>
+        <button
+          onClick={() => setActiveSubTab('issue')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all border-b-2 cursor-pointer ${
+            activeSubTab === 'issue'
+              ? 'border-blue-500 text-blue-400 bg-blue-500/10'
+              : 'border-transparent text-gray-400 hover:text-gray-200 hover:bg-dark-hover'
+          }`}
+        >
+          <PlusCircle className="w-4 h-4" />
+          Issue JIT Token
+        </button>
+        <button
+          onClick={() => setActiveSubTab('tokens')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all border-b-2 cursor-pointer ${
+            activeSubTab === 'tokens'
+              ? 'border-blue-500 text-blue-400 bg-blue-500/10'
+              : 'border-transparent text-gray-400 hover:text-gray-200 hover:bg-dark-hover'
+          }`}
+        >
+          <Key className="w-4 h-4" />
+          Active Tokens ({stats.active_tokens || 0})
+        </button>
+        <button
+          onClick={() => setActiveSubTab('audit_logs')}
+          className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all border-b-2 cursor-pointer ${
+            activeSubTab === 'audit_logs'
+              ? 'border-blue-500 text-blue-400 bg-blue-500/10'
+              : 'border-transparent text-gray-400 hover:text-gray-200 hover:bg-dark-hover'
+          }`}
+        >
+          <History className="w-4 h-4" />
+          Permanent Audit Trail ({auditLogs.length})
         </button>
       </div>
 
-      {/* Metrics Row */}
-      <div className="grid grid-cols-5 gap-4">
-        <div className="glass p-4 rounded-xl flex items-center justify-between border-l-4 border-l-emerald-500">
-          <div>
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Active Tokens</span>
-            <span className="text-2xl font-extrabold text-white font-mono">{metrics?.active_tokens ?? 0}</span>
+      {/* METRICS METRIC CARDS */}
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Total Issued</span>
+            <Database className="w-4 h-4 text-blue-400" />
           </div>
-          <Zap className="w-7 h-7 text-emerald-400 opacity-80" />
+          <div className="text-2xl font-bold text-white">{stats.total_tokens || 0}</div>
+          <span className="text-[10px] text-gray-500">MongoDB Hashed Tokens</span>
         </div>
 
-        <div className="glass p-4 rounded-xl flex items-center justify-between border-l-4 border-l-amber-500">
-          <div>
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Pending Requests</span>
-            <span className="text-2xl font-extrabold text-white font-mono">{metrics?.pending_requests ?? 0}</span>
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Active Tokens</span>
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
           </div>
-          <Clock className="w-7 h-7 text-amber-400 opacity-80" />
+          <div className="text-2xl font-bold text-emerald-400">{stats.active_tokens || 0}</div>
+          <span className="text-[10px] text-emerald-500/80">Valid JIT Sessions</span>
         </div>
 
-        <div className="glass p-4 rounded-xl flex items-center justify-between border-l-4 border-l-gray-500">
-          <div>
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Expired Tokens</span>
-            <span className="text-2xl font-extrabold text-white font-mono">{metrics?.expired_tokens ?? 0}</span>
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Expired Tokens</span>
+            <Clock className="w-4 h-4 text-amber-400" />
           </div>
-          <Lock className="w-7 h-7 text-gray-400 opacity-80" />
+          <div className="text-2xl font-bold text-amber-400">{stats.expired_tokens || 0}</div>
+          <span className="text-[10px] text-amber-500/80">Timer Elapsed</span>
         </div>
 
-        <div className="glass p-4 rounded-xl flex items-center justify-between border-l-4 border-l-rose-500">
-          <div>
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Revoked Tokens</span>
-            <span className="text-2xl font-extrabold text-white font-mono">{metrics?.revoked_tokens ?? 0}</span>
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Revoked Tokens</span>
+            <XCircle className="w-4 h-4 text-rose-400" />
           </div>
-          <Power className="w-7 h-7 text-rose-400 opacity-80" />
+          <div className="text-2xl font-bold text-rose-400">{stats.revoked_tokens || 0}</div>
+          <span className="text-[10px] text-rose-500/80">Admin Revocations</span>
         </div>
 
-        <div className="glass p-4 rounded-xl flex items-center justify-between border-l-4 border-l-blue-500">
-          <div>
-            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Avg Approval Time</span>
-            <span className="text-2xl font-extrabold text-white font-mono">{metrics?.avg_approval_seconds ?? 12}s</span>
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30 col-span-2 md:col-span-1">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Avg Duration</span>
+            <Zap className="w-4 h-4 text-purple-400" />
           </div>
-          <Activity className="w-7 h-7 text-blue-400 opacity-80" />
+          <div className="text-2xl font-bold text-purple-400">{stats.average_session_duration_minutes || 0}m</div>
+          <span className="text-[10px] text-purple-500/80">Per JIT Grant</span>
         </div>
       </div>
 
-      {/* Main Grid: Active Tokens vs Admin Approval Panel */}
-      <div className="grid grid-cols-12 gap-6">
-        
-        {/* Left 7 Columns: Active & Temporary JIT Tokens */}
-        <div className="col-span-7 space-y-6">
+      {/* OVERVIEW SUBTAB */}
+      {activeSubTab === 'overview' && (
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
           
-          <div className="glass p-5 rounded-xl space-y-4">
-            <div className="flex justify-between items-center border-b border-dark-border/60 pb-3">
-              <span className="text-xs font-bold text-gray-300 uppercase tracking-wider flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                Active JIT Privileged Tokens ({activeTokens.length})
-              </span>
-              <button onClick={fetchPamData} className="text-gray-400 hover:text-white cursor-pointer">
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              </button>
+          {/* Left Panel: Threshold & Selected Employee */}
+          <div className="xl:col-span-1 space-y-6">
+            
+            {/* Threshold Settings */}
+            <div className="glass p-5 rounded-xl border border-dark-border bg-dark-card/30">
+              <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider mb-3">
+                <Sliders className="w-4 h-4 text-blue-400" />
+                <span>Critical Risk Threshold</span>
+              </div>
+              <form onSubmit={handleSaveThreshold} className="space-y-3">
+                <div>
+                  <label className="text-xs text-gray-400 block mb-1">Trigger Threshold Score ({tempThreshold})</label>
+                  <input
+                    type="range"
+                    min="10"
+                    max="80"
+                    value={tempThreshold}
+                    onChange={(e) => setTempThreshold(e.target.value)}
+                    className="w-full h-2 bg-dark-hover rounded-lg appearance-none cursor-pointer accent-blue-500"
+                  />
+                  <div className="flex justify-between text-[10px] text-gray-500 mt-1">
+                    <span>10 (Strict)</span>
+                    <span>30 (Default)</span>
+                    <span>80 (Relaxed)</span>
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
+                >
+                  Save Threshold
+                </button>
+                {savedMsg && (
+                  <p className="text-xs text-emerald-400 text-center animate-fade-in">{savedMsg}</p>
+                )}
+              </form>
             </div>
 
-            {activeTokens.length === 0 ? (
-              <div className="text-center p-8 text-gray-500 text-xs font-sans">
-                No active JIT tokens provisioned. Use "Request Privileged Access" to obtain time-boxed credentials.
+            {/* Selected Employee Card */}
+            <div className="glass p-5 rounded-xl border border-dark-border bg-dark-card/30 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-gray-400 uppercase tracking-wider">Target Workstation</span>
+                {selectedEmp?.is_privileged_user && (
+                  <span className="text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30 px-2 py-0.5 rounded-full">
+                    Privileged
+                  </span>
+                )}
               </div>
-            ) : (
-              <div className="space-y-3">
-                {activeTokens.map(token => {
-                  const timer = getTimeRemaining(token.expiry_time);
+
+              {selectedEmp ? (
+                <div className="flex items-center gap-3 p-3 bg-dark-hover/50 rounded-lg border border-dark-border/50">
+                  <div className="w-10 h-10 bg-blue-500/20 border border-blue-500/40 rounded-lg flex items-center justify-center font-bold text-blue-400 font-mono">
+                    {selectedEmp.employee_id.slice(-3)}
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">{selectedEmp.full_name}</h3>
+                    <p className="text-xs text-gray-400">{selectedEmp.employee_id} &middot; {selectedEmp.department || selectedEmp.functional_unit || 'SOC'}</p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-amber-400/80 bg-amber-500/10 p-3 rounded-lg border border-amber-500/20">
+                  No employee currently selected. Select an employee from the workspace header or navigation list.
+                </p>
+              )}
+            </div>
+
+            {/* Quick Actions Card */}
+            <div className="glass p-5 rounded-xl border border-dark-border bg-dark-card/30 space-y-3">
+              <span className="text-xs font-bold text-gray-400 uppercase tracking-wider">Quick Actions</span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => setActiveSubTab('issue')}
+                  className="p-3 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 rounded-lg text-left transition-all"
+                >
+                  <PlusCircle className="w-5 h-5 text-blue-400 mb-1" />
+                  <div className="text-xs font-bold text-white">Issue Token</div>
+                  <div className="text-[10px] text-gray-400">Scoped access token</div>
+                </button>
+
+                <button
+                  onClick={() => setActiveSubTab('audit_logs')}
+                  className="p-3 bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/30 rounded-lg text-left transition-all"
+                >
+                  <History className="w-5 h-5 text-purple-400 mb-1" />
+                  <div className="text-xs font-bold text-white">Audit Trail</div>
+                  <div className="text-[10px] text-gray-400">Permanent security logs</div>
+                </button>
+              </div>
+            </div>
+
+          </div>
+
+          {/* Right Panel: Workstation Unlock & Permission Distribution */}
+          <div className="xl:col-span-2 space-y-6">
+
+            {/* Workstation Token Unlock Form */}
+            <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 rounded-lg">
+                  <Key className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">Workstation Unlock Verification</h2>
+                  <p className="text-xs text-gray-400">Validate JIT token string against MongoDB SHA-256 store to restore workspace access.</p>
+                </div>
+              </div>
+
+              <form onSubmit={handleVerify} className="space-y-4">
+                <div>
+                  <label className="text-xs font-semibold text-gray-300 block mb-1.5">Enter JIT Token (e.g. JIT-XXXX-YYYY-ZZZZ)</label>
+                  <div className="flex gap-3">
+                    <input
+                      type="text"
+                      placeholder="JIT-XXXX-YYYY-ZZZZ"
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
+                      className="flex-1 px-4 py-2.5 bg-dark-hover border border-dark-border rounded-lg text-sm text-white font-mono tracking-widest focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-2"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      Verify & Unlock
+                    </button>
+                  </div>
+                </div>
+
+                {verifyErr && (
+                  <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg text-xs text-rose-400 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{verifyErr}</span>
+                  </div>
+                )}
+
+                {verifySuccess && (
+                  <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-xs text-emerald-400 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Token verified successfully! JIT access granted. Workstation unlocked.</span>
+                  </div>
+                )}
+              </form>
+            </div>
+
+            {/* Permission Scope Breakdown Visualizer */}
+            <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="w-5 h-5 text-blue-400" />
+                  <h2 className="text-base font-bold text-white">Active Permission Scope Distribution</h2>
+                </div>
+                <span className="text-xs text-gray-400">Total 16 Scope Modules</span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {ALL_PERMISSIONS.map((perm) => {
+                  const count = stats.permission_distribution?.[perm] || 0;
                   return (
-                    <div key={token.token_id} className="p-4 rounded-lg bg-dark-card border border-emerald-500/30 space-y-3">
-                      <div className="flex justify-between items-start">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-bold text-sm text-emerald-400">{token.token_id}</span>
-                            <span className="text-xs font-semibold text-white">&middot; {token.resource}</span>
-                          </div>
-                          <p className="text-xs text-gray-400 mt-0.5">
-                            Assigned to: <strong className="text-gray-200">{token.employee_name}</strong> ({token.employee_id})
-                          </p>
+                    <div key={perm} className="p-3 bg-dark-hover/40 border border-dark-border/40 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-gray-300 truncate" title={perm}>{perm}</span>
+                      <div className="flex items-center justify-between mt-2">
+                        <div className="h-1.5 flex-1 bg-dark-border rounded-full overflow-hidden mr-2">
+                          <div 
+                            className="h-full bg-blue-500 rounded-full" 
+                            style={{ width: `${Math.min(100, count * 20)}%` }}
+                          />
                         </div>
-
-                        {/* Live Countdown Timer Badge */}
-                        <div className="flex flex-col items-end">
-                          <div className="flex items-center gap-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/40 rounded-md text-emerald-400 font-mono font-bold text-xs">
-                            <Clock className="w-3.5 h-3.5 animate-spin" />
-                            <span>{timer || 'Expired'}</span>
-                          </div>
-                          <span className="text-[10px] text-gray-500 mt-1">Duration: {token.duration_minutes}m</span>
-                        </div>
-                      </div>
-
-                      <div className="p-2.5 rounded bg-dark-bg/60 border border-dark-border text-xs text-gray-300 font-mono">
-                        <div><strong>Purpose:</strong> {token.purpose}</div>
-                        <div><strong>Justification:</strong> {token.justification}</div>
-                      </div>
-
-                      <div className="flex justify-between items-center text-[11px] pt-1">
-                        <span className="text-gray-500 font-mono">Expires: {token.expiry_time}</span>
-                        
-                        {/* Emergency Kill-Switch Button */}
-                        <button
-                          onClick={() => handleRevokeToken(token.token_id)}
-                          disabled={actionLoadingId === token.token_id}
-                          className="flex items-center gap-1.5 px-2.5 py-1 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded text-xs font-semibold transition-all cursor-pointer disabled:opacity-50"
-                        >
-                          <Power className="w-3 h-3" />
-                          Emergency Revoke
-                        </button>
+                        <span className="text-[10px] font-mono font-bold text-blue-400">{count}</span>
                       </div>
                     </div>
                   );
                 })}
               </div>
-            )}
-          </div>
-
-          {/* All Token Audit Feed */}
-          <div className="glass p-5 rounded-xl space-y-4">
-            <span className="text-xs font-bold text-gray-300 uppercase tracking-wider flex items-center gap-2">
-              <FileText className="w-4 h-4 text-blue-400" />
-              Token Lifecycle Registry ({tokens.length} total)
-            </span>
-
-            <div className="overflow-x-auto max-h-72">
-              <table className="w-full text-left text-xs">
-                <thead className="text-[10px] uppercase tracking-wider text-gray-400 bg-dark-bg/60 border-b border-dark-border">
-                  <tr>
-                    <th className="p-2.5">Token ID</th>
-                    <th className="p-2.5">Employee</th>
-                    <th className="p-2.5">Resource</th>
-                    <th className="p-2.5">Risk Level</th>
-                    <th className="p-2.5">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-dark-border/40 font-sans">
-                  {tokens.map(t => (
-                    <tr key={t.token_id} className="hover:bg-dark-hover/30">
-                      <td className="p-2.5 font-mono text-gray-300">{t.token_id}</td>
-                      <td className="p-2.5 text-gray-200">{t.employee_name} ({t.employee_id})</td>
-                      <td className="p-2.5 text-gray-300">{t.resource}</td>
-                      <td className="p-2.5">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                          t.risk_level === 'low' ? 'text-emerald-400 bg-emerald-500/10' :
-                          t.risk_level === 'medium' ? 'text-amber-400 bg-amber-500/10' :
-                          t.risk_level === 'high' ? 'text-rose-400 bg-rose-500/10' : 'text-fuchsia-400 bg-fuchsia-500/10'
-                        }`}>
-                          {t.risk_level}
-                        </span>
-                      </td>
-                      <td className="p-2.5">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
-                          t.status === 'active' ? 'text-emerald-400 bg-emerald-500/10 border border-emerald-500/30' :
-                          t.status === 'pending' ? 'text-amber-400 bg-amber-500/10 border border-amber-500/30' :
-                          t.status === 'expired' ? 'text-gray-400 bg-gray-500/10 border border-gray-500/30' :
-                          'text-rose-400 bg-rose-500/10 border border-rose-500/30'
-                        }`}>
-                          {t.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             </div>
+
           </div>
 
         </div>
+      )}
 
-        {/* Right 5 Columns: Admin Approval Panel */}
-        <div className="col-span-5 space-y-6">
-          
-          <div className="glass p-5 rounded-xl space-y-4">
-            <div className="flex justify-between items-center border-b border-dark-border/60 pb-3">
-              <span className="text-xs font-bold text-gray-300 uppercase tracking-wider flex items-center gap-2">
-                <UserCheck className="w-4 h-4 text-amber-400" />
-                Role-Gated Approval Queue ({pendingTokens.length})
-              </span>
-              <span className="text-[10px] font-mono text-gray-400 bg-dark-bg px-2 py-0.5 rounded border border-dark-border">
-                Role: {currentUser?.role?.toUpperCase() || 'ADMIN'}
-              </span>
+      {/* ISSUE TOKEN SUBTAB */}
+      {activeSubTab === 'issue' && (
+        <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 max-w-4xl mx-auto space-y-6">
+          <div className="flex items-center gap-3 border-b border-dark-border pb-4">
+            <div className="p-3 bg-blue-500/10 border border-blue-500/30 text-blue-400 rounded-xl">
+              <PlusCircle className="w-6 h-6" />
             </div>
-
-            {pendingTokens.length === 0 ? (
-              <div className="text-center p-8 text-gray-500 text-xs">
-                No pending requests requiring approval.
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {pendingTokens.map(req => (
-                  <div key={req.token_id} className="p-4 rounded-lg bg-dark-card border border-amber-500/30 space-y-3">
-                    <div className="flex justify-between items-start">
-                      <div>
-                        <div className="font-semibold text-sm text-white">{req.employee_name}</div>
-                        <div className="text-xs text-gray-400 font-mono">{req.employee_id} &middot; {req.department}</div>
-                      </div>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                        {req.required_approver?.toUpperCase()} APPROVAL REQ
-                      </span>
-                    </div>
-
-                    <div className="p-2.5 rounded bg-dark-bg/60 border border-dark-border text-xs text-gray-300 font-mono space-y-1">
-                      <div><strong>Resource:</strong> {req.resource}</div>
-                      <div><strong>Duration:</strong> {req.duration_minutes} minutes</div>
-                      <div><strong>Trust Score:</strong> <span className={req.trust_score >= 70 ? 'text-amber-400' : 'text-rose-400'}>{req.trust_score}/100</span></div>
-                      <div><strong>Justification:</strong> {req.justification}</div>
-                    </div>
-
-                    {/* Action Buttons */}
-                    <div className="flex gap-2 pt-1">
-                      <button
-                        onClick={() => handleApproveReject(req.token_id, 'approve')}
-                        disabled={actionLoadingId === req.token_id}
-                        className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold transition-all flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Approve
-                      </button>
-
-                      <button
-                        onClick={() => handleApproveReject(req.token_id, 'reject')}
-                        disabled={actionLoadingId === req.token_id}
-                        className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-xs font-bold transition-all flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <div>
+              <h2 className="text-lg font-bold text-white">Issue New JIT Access Token</h2>
+              <p className="text-xs text-gray-400">Grant temporary access tokens with custom expiration timers and individual permission scope selection.</p>
+            </div>
           </div>
 
-        </div>
-
-      </div>
-
-      {/* Access Request Modal */}
-      {showRequestModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-lg glass rounded-xl border border-dark-border p-6 shadow-2xl space-y-5">
+          <form onSubmit={handleIssueTokenSubmit} className="space-y-6">
             
-            <div className="flex justify-between items-center border-b border-dark-border pb-3">
-              <div className="flex items-center gap-2">
-                <Key className="w-5 h-5 text-blue-500" />
-                <h3 className="text-base font-bold text-white">Request Privileged JIT Access Token</h3>
+            {/* Target Employee Info */}
+            <div className="p-4 bg-dark-hover/50 rounded-xl border border-dark-border/60 flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Target Employee</span>
+                <span className="text-sm font-bold text-white">{selectedEmp?.full_name || "No employee selected"}</span>
+                <span className="text-xs text-gray-400 ml-2">({selectedEmp?.employee_id || "N/A"})</span>
               </div>
-              <button
-                onClick={() => setShowRequestModal(false)}
-                className="text-gray-400 hover:text-white cursor-pointer"
-              >
-                &times;
-              </button>
+              <span className="text-xs px-2.5 py-1 bg-blue-500/10 text-blue-400 border border-blue-500/20 rounded-md">
+                {selectedEmp?.department || selectedEmp?.functional_unit || "SOC"}
+              </span>
             </div>
 
-            {requestResult ? (
-              /* AI Risk Analysis Breakdown Card */
-              <div className="space-y-4">
-                <div className={`p-4 rounded-lg border ${
-                  requestResult.status === 'active' ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' :
-                  requestResult.status === 'pending' ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' :
-                  'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                }`}>
-                  <div className="flex items-center gap-2 font-bold text-sm mb-1">
-                    {requestResult.status === 'active' ? <CheckCircle2 className="w-5 h-5" /> :
-                     requestResult.status === 'pending' ? <Clock className="w-5 h-5" /> :
-                     <ShieldAlert className="w-5 h-5" />}
-                    <span>AI Verdict: {requestResult.explanation}</span>
+            {/* Access Level Selector */}
+            <div className="space-y-3">
+              <label className="text-xs font-bold text-gray-200 uppercase tracking-wider block">1. Select Access Level Scope</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div 
+                  onClick={() => setIssueAccessType('Full Access')}
+                  className={`p-4 rounded-xl border cursor-pointer transition-all ${
+                    issueAccessType === 'Full Access' 
+                      ? 'bg-blue-500/10 border-blue-500/60 text-white ring-1 ring-blue-500/40' 
+                      : 'bg-dark-hover/40 border-dark-border/50 text-gray-400 hover:bg-dark-hover'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-bold flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                      Option 1: Full Access
+                    </span>
+                    {issueAccessType === 'Full Access' && <CheckCircle2 className="w-4 h-4 text-blue-400" />}
                   </div>
-                  <div className="text-xs font-mono mt-2">
-                    Risk Level: <strong className="uppercase">{requestResult.risk_level}</strong> &middot; Status: <strong className="uppercase">{requestResult.status}</strong>
+                  <p className="text-xs text-gray-400">Grants complete unrestricted access across all 16 platform modules.</p>
+                </div>
+
+                <div 
+                  onClick={() => setIssueAccessType('Limited Access')}
+                  className={`p-4 rounded-xl border cursor-pointer transition-all ${
+                    issueAccessType === 'Limited Access' 
+                      ? 'bg-purple-500/10 border-purple-500/60 text-white ring-1 ring-purple-500/40' 
+                      : 'bg-dark-hover/40 border-dark-border/50 text-gray-400 hover:bg-dark-hover'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-sm font-bold flex items-center gap-2">
+                      <Sliders className="w-4 h-4 text-purple-400" />
+                      Option 2: Limited Access
+                    </span>
+                    {issueAccessType === 'Limited Access' && <CheckCircle2 className="w-4 h-4 text-purple-400" />}
+                  </div>
+                  <p className="text-xs text-gray-400">Select granular individual permissions allowed by this JIT token.</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Granular Permission Checkboxes */}
+            {issueAccessType === 'Limited Access' && (
+              <div className="space-y-3 p-4 bg-dark-hover/30 rounded-xl border border-dark-border/50">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-purple-300 uppercase tracking-wider">Configure Granular Permissions ({selectedPermissions.length}/16 Selected)</label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPermissions([...ALL_PERMISSIONS])}
+                      className="text-[10px] text-blue-400 hover:underline"
+                    >
+                      Select All
+                    </button>
+                    <span className="text-gray-600">|</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPermissions([])}
+                      className="text-[10px] text-rose-400 hover:underline"
+                    >
+                      Clear All
+                    </button>
                   </div>
                 </div>
 
-                <div className="p-4 rounded bg-dark-card border border-dark-border text-xs space-y-2">
-                  <div className="font-bold text-gray-200">AI Risk Factors Evaluated:</div>
-                  <ul className="list-disc pl-4 space-y-1 text-gray-400 font-mono">
-                    {requestResult.risk_factors?.map((f, i) => (
-                      <li key={i}>{f}</li>
-                    ))}
-                  </ul>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  {ALL_PERMISSIONS.map((perm) => {
+                    const isChecked = selectedPermissions.includes(perm);
+                    return (
+                      <label 
+                        key={perm} 
+                        className={`flex items-center gap-2.5 p-2.5 rounded-lg border text-xs font-medium cursor-pointer transition-all ${
+                          isChecked 
+                            ? 'bg-purple-500/20 border-purple-500/40 text-purple-200' 
+                            : 'bg-dark-hover/40 border-dark-border/40 text-gray-400 hover:text-gray-200'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => togglePermission(perm)}
+                          className="rounded border-dark-border text-purple-600 focus:ring-purple-500 bg-dark-card"
+                        />
+                        <span className="truncate">{perm}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Expiration Timer Selector */}
+            <div className="space-y-3">
+              <label className="text-xs font-bold text-gray-200 uppercase tracking-wider block">2. Select Token Expiration Duration</label>
+              
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                {PRESET_DURATIONS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setSelectedDurationPreset(preset)}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
+                      selectedDurationPreset === preset
+                        ? 'bg-blue-600 border-blue-500 text-white shadow-md'
+                        : 'bg-dark-hover/60 border-dark-border text-gray-300 hover:bg-dark-hover'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              {/* Custom Duration Fields */}
+              {selectedDurationPreset === 'Custom Duration' && (
+                <div className="p-4 bg-dark-hover/40 rounded-xl border border-dark-border/50 grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3">
+                  <div>
+                    <label className="text-[10px] text-gray-400 block mb-1">Days</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={customDays}
+                      onChange={(e) => setCustomDays(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-dark-card border border-dark-border rounded text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-gray-400 block mb-1">Hours</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="23"
+                      value={customHours}
+                      onChange={(e) => setCustomHours(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-dark-card border border-dark-border rounded text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-gray-400 block mb-1">Minutes</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="59"
+                      value={customMinutes}
+                      onChange={(e) => setCustomMinutes(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-dark-card border border-dark-border rounded text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-gray-400 block mb-1">Seconds</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="59"
+                      value={customSeconds}
+                      onChange={(e) => setCustomSeconds(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-dark-card border border-dark-border rounded text-xs text-white"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {issueError && (
+              <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg text-xs text-rose-400 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{issueError}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={issuing}
+              className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-xl font-bold text-sm transition-all shadow-lg cursor-pointer flex items-center justify-center gap-2"
+            >
+              {issuing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
+              <span>Issue & Hashed-Store JIT Access Token</span>
+            </button>
+          </form>
+
+          {/* Newly Issued Token Display Modal */}
+          {newlyIssuedToken && (
+            <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+              <div className="glass p-6 rounded-2xl border border-emerald-500/40 bg-dark-card max-w-lg w-full space-y-4 shadow-2xl">
+                <div className="flex items-center gap-3 text-emerald-400 border-b border-dark-border pb-3">
+                  <CheckCircle2 className="w-6 h-6" />
+                  <h3 className="text-lg font-bold text-white">JIT Token Issued Successfully</h3>
+                </div>
+
+                <div className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-300">
+                  <span className="font-bold block mb-1">IMPORTANT SECURITY NOTICE:</span>
+                  This plaintext token string is displayed ONLY ONCE. In MongoDB, only the SHA-256 cryptographic hash is stored.
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs text-gray-400 block">Generated Plaintext Token</label>
+                  <div className="flex items-center justify-between p-3 bg-dark-hover border border-emerald-500/50 rounded-xl font-mono text-emerald-400 font-bold text-base">
+                    <span>{newlyIssuedToken.secure_token}</span>
+                    <button
+                      onClick={() => handleCopyText(newlyIssuedToken.secure_token)}
+                      className="p-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 rounded-lg text-xs font-sans flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedToken === newlyIssuedToken.secure_token ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                      <span>{copiedToken === newlyIssuedToken.secure_token ? 'Copied!' : 'Copy'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-xs text-gray-300 bg-dark-hover/40 p-3 rounded-lg">
+                  <div><span className="text-gray-500">Token ID:</span> {newlyIssuedToken.token_id}</div>
+                  <div><span className="text-gray-500">Scope:</span> {newlyIssuedToken.access_type}</div>
+                  <div><span className="text-gray-500">Permissions:</span> {newlyIssuedToken.granted_permissions?.length || 0} Modules</div>
+                  <div><span className="text-gray-500">Expires At:</span> {new Date(newlyIssuedToken.expires_at).toLocaleTimeString()}</div>
                 </div>
 
                 <button
-                  type="button"
-                  onClick={() => setShowRequestModal(false)}
-                  className="w-full py-2 bg-blue-600 text-white rounded text-xs font-bold cursor-pointer"
+                  onClick={() => setNewlyIssuedToken(null)}
+                  className="w-full py-2.5 bg-dark-hover hover:bg-gray-800 text-white rounded-xl text-xs font-bold border border-dark-border cursor-pointer"
                 >
-                  Close & View Dashboard
+                  Close & Dismiss
                 </button>
               </div>
-            ) : (
-              /* Request Form */
-              <form onSubmit={handleCreateRequest} className="space-y-4">
-                
-                {/* Employee Selector */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
-                    Requester Identity Profile
-                  </label>
-                  <select
-                    className="w-full py-2 px-3 text-xs bg-dark-bg border border-dark-border rounded text-gray-200"
-                    value={selectedEmpId}
-                    onChange={e => setSelectedEmpId(e.target.value)}
-                  >
-                    {employees.map(emp => (
-                      <option key={emp.employee_id} value={emp.employee_id}>
-                        {emp.full_name} ({emp.employee_id}) — Score: {emp.current_score}/100
-                      </option>
-                    ))}
-                  </select>
-                </div>
+            </div>
+          )}
 
-                {/* Target Resource */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
-                    Target Sensitive Resource
-                  </label>
-                  <select
-                    className="w-full py-2 px-3 text-xs bg-dark-bg border border-dark-border rounded text-gray-200"
-                    value={selectedResource}
-                    onChange={e => setSelectedResource(e.target.value)}
-                  >
-                    {RESOURCES.map(r => (
-                      <option key={r} value={r}>{r}</option>
-                    ))}
-                  </select>
-                </div>
+        </div>
+      )}
 
-                {/* Duration */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
-                    Requested Duration
-                  </label>
-                  <select
-                    className="w-full py-2 px-3 text-xs bg-dark-bg border border-dark-border rounded text-gray-200 font-mono"
-                    value={duration}
-                    onChange={e => setDuration(Number(e.target.value))}
-                  >
-                    {DURATIONS.map(d => (
-                      <option key={d} value={d}>{d} minutes</option>
-                    ))}
-                  </select>
-                </div>
+      {/* ACTIVE TOKENS TABLE SUBTAB */}
+      {activeSubTab === 'tokens' && (
+        <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-dark-border pb-4">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Key className="w-5 h-5 text-blue-400" />
+                Persistent JIT Tokens Registry
+              </h2>
+              <p className="text-xs text-gray-400">Manage issued tokens, extend expiration timers, or revoke active access scopes.</p>
+            </div>
 
-                {/* Purpose */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
-                    Short Purpose
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Database schema migration patch"
-                    value={purpose}
-                    onChange={e => setPurpose(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-dark-bg border border-dark-border rounded text-gray-200"
-                  />
-                </div>
+            {/* Filter and Search controls */}
+            <div className="flex items-center gap-3">
+              <div className="relative">
+                <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  placeholder="Search Token ID / Employee..."
+                  value={tokenSearchQuery}
+                  onChange={(e) => setTokenSearchQuery(e.target.value)}
+                  className="pl-9 pr-3 py-1.5 bg-dark-hover border border-dark-border rounded-lg text-xs text-white focus:outline-none focus:border-blue-500"
+                />
+              </div>
 
-                {/* Business Justification */}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 uppercase tracking-wider mb-1">
-                    Business Justification (Required)
-                  </label>
-                  <textarea
-                    rows={3}
-                    required
-                    placeholder="Provide detailed ticket reference or operational business need..."
-                    value={justification}
-                    onChange={e => setJustification(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-dark-bg border border-dark-border rounded text-gray-200"
-                  />
-                </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-1.5 bg-dark-hover border border-dark-border rounded-lg text-xs text-gray-200 focus:outline-none"
+              >
+                <option value="All">All Statuses</option>
+                <option value="Active">Active Only</option>
+                <option value="Expired">Expired Only</option>
+                <option value="Revoked">Revoked Only</option>
+              </select>
+            </div>
+          </div>
 
-                <div className="flex gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowRequestModal(false)}
-                    className="flex-1 py-2 bg-dark-hover border border-dark-border text-gray-300 text-xs rounded font-medium cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={!justification.trim() || submitting}
-                    className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
-                  >
-                    {submitting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : 'Evaluate & Issue Token'}
-                  </button>
-                </div>
-              </form>
-            )}
+          {/* Tokens Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs text-gray-300">
+              <thead className="bg-dark-hover/60 text-gray-400 uppercase tracking-wider font-semibold border-b border-dark-border">
+                <tr>
+                  <th className="p-3">Token ID</th>
+                  <th className="p-3">Employee</th>
+                  <th className="p-3">Scope / Permissions</th>
+                  <th className="p-3">Issued At</th>
+                  <th className="p-3">Expires At</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-dark-border/40">
+                {filteredTokens.length > 0 ? filteredTokens.map((t) => (
+                  <tr key={t.token_id} className="hover:bg-dark-hover/30 transition-all">
+                    <td className="p-3 font-mono font-bold text-blue-400">{t.token_id}</td>
+                    <td className="p-3">
+                      <div className="font-bold text-white">{t.employee_name}</div>
+                      <div className="text-[10px] text-gray-500">{t.employee_id} &middot; {t.department}</div>
+                    </td>
+                    <td className="p-3">
+                      <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
+                        t.access_type === 'Full Access' 
+                          ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30' 
+                          : 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
+                      }`}>
+                        {t.access_type} ({t.granted_permissions?.length || 0})
+                      </span>
+                    </td>
+                    <td className="p-3 text-gray-400">{new Date(t.issued_at).toLocaleTimeString()}</td>
+                    <td className="p-3 text-gray-400">{new Date(t.expires_at).toLocaleTimeString()}</td>
+                    <td className="p-3">
+                      <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                        t.status === 'Active' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' :
+                        t.status === 'Expired' ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30' :
+                        'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                      }`}>
+                        {t.status}
+                      </span>
+                    </td>
+                    <td className="p-3 text-right space-x-2">
+                      <button
+                        onClick={() => setSelectedTokenDetails(t)}
+                        className="px-2 py-1 bg-dark-hover hover:bg-gray-800 text-gray-300 rounded border border-dark-border text-[10px]"
+                      >
+                        Details
+                      </button>
+                      {t.status === 'Active' && (
+                        <>
+                          <button
+                            onClick={() => setExtendModalToken(t)}
+                            className="px-2 py-1 bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 rounded border border-blue-500/30 text-[10px]"
+                          >
+                            Extend
+                          </button>
+                          <button
+                            onClick={() => setRevokeModalToken(t)}
+                            className="px-2 py-1 bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 rounded border border-rose-500/30 text-[10px]"
+                          >
+                            Revoke
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                )) : (
+                  <tr>
+                    <td colSpan="7" className="p-8 text-center text-gray-500">
+                      No JIT tokens found matching the filter criteria.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
+      {/* AUDIT LOGS SUBTAB */}
+      {activeSubTab === 'audit_logs' && (
+        <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-dark-border pb-4">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <History className="w-5 h-5 text-purple-400" />
+                Permanent JIT Security Audit Trail
+              </h2>
+              <p className="text-xs text-gray-400">Immutable, append-only logs of all JIT issuing, unlock attempts, extensions, and revocations.</p>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <div className="relative">
+                <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  placeholder="Search logs..."
+                  value={auditSearchQuery}
+                  onChange={(e) => setAuditSearchQuery(e.target.value)}
+                  className="pl-9 pr-3 py-1.5 bg-dark-hover border border-dark-border rounded-lg text-xs text-white focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={auditEventFilter}
+                onChange={(e) => setAuditEventFilter(e.target.value)}
+                className="px-3 py-1.5 bg-dark-hover border border-dark-border rounded-lg text-xs text-gray-200 focus:outline-none"
+              >
+                <option value="All">All Events</option>
+                <option value="Token Issued">Token Issued</option>
+                <option value="Token Used">Token Used</option>
+                <option value="Unlock Attempt">Unlock Attempt</option>
+                <option value="Failed Unlock">Failed Unlock</option>
+                <option value="Token Revoked">Token Revoked</option>
+                <option value="Timer Extended">Timer Extended</option>
+                <option value="Token Expired">Token Expired</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs text-gray-300">
+              <thead className="bg-dark-hover/60 text-gray-400 uppercase tracking-wider font-semibold border-b border-dark-border">
+                <tr>
+                  <th className="p-3">Timestamp</th>
+                  <th className="p-3">Event Type</th>
+                  <th className="p-3">Employee</th>
+                  <th className="p-3">Admin</th>
+                  <th className="p-3">Token ID</th>
+                  <th className="p-3">IP / Device</th>
+                  <th className="p-3">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-dark-border/40">
+                {filteredLogs.length > 0 ? filteredLogs.map((l, i) => (
+                  <tr key={i} className="hover:bg-dark-hover/30 transition-all">
+                    <td className="p-3 text-gray-400 font-mono text-[11px]">{new Date(l.timestamp).toLocaleString()}</td>
+                    <td className="p-3">
+                      <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                        l.event_type === 'Token Issued' ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30' :
+                        l.event_type === 'Token Used' || l.event_type === 'Unlock Attempt' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' :
+                        l.event_type === 'Failed Unlock' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30' :
+                        l.event_type === 'Token Revoked' ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' :
+                        'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                      }`}>
+                        {l.event_type}
+                      </span>
+                    </td>
+                    <td className="p-3 font-semibold text-white">{l.employee?.name || l.employee?.id || 'System'}</td>
+                    <td className="p-3 text-gray-400">{l.admin?.name || 'System'}</td>
+                    <td className="p-3 font-mono text-blue-400">{l.token_id}</td>
+                    <td className="p-3 text-gray-400 text-[11px]">
+                      <div>{l.ip_address}</div>
+                      <div className="text-[9px] text-gray-500 truncate max-w-[120px]">{l.device_info}</div>
+                    </td>
+                    <td className="p-3 text-gray-300 text-xs max-w-xs truncate">{l.notes}</td>
+                  </tr>
+                )) : (
+                  <tr>
+                    <td colSpan="7" className="p-8 text-center text-gray-500">
+                      No audit logs match current filters.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* EXTEND EXPIRY MODAL */}
+      {extendModalToken && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="glass p-6 rounded-2xl border border-blue-500/40 bg-dark-card max-w-md w-full space-y-4">
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <Clock className="w-5 h-5 text-blue-400" />
+              Extend Token Expiration Timer
+            </h3>
+            <p className="text-xs text-gray-400">Token ID: <span className="font-mono text-blue-400">{extendModalToken.token_id}</span></p>
+
+            <div>
+              <label className="text-xs text-gray-300 block mb-1">Additional Duration (Minutes)</label>
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                value={extendMinutes}
+                onChange={(e) => setExtendMinutes(e.target.value)}
+                className="w-full px-3 py-2 bg-dark-hover border border-dark-border rounded text-sm text-white"
+              />
+            </div>
+
+            <div className="flex gap-2 justify-end">
+              <button
+                onClick={() => setExtendModalToken(null)}
+                className="px-4 py-2 bg-dark-hover text-gray-300 rounded text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleExtendConfirm}
+                disabled={actionLoading}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded text-xs"
+              >
+                {actionLoading ? 'Extending...' : 'Extend Expiry'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REVOKE TOKEN MODAL */}
+      {revokeModalToken && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="glass p-6 rounded-2xl border border-rose-500/40 bg-dark-card max-w-md w-full space-y-4">
+            <h3 className="text-base font-bold text-rose-400 flex items-center gap-2">
+              <AlertOctagon className="w-5 h-5" />
+              Revoke Active JIT Token
+            </h3>
+            <p className="text-xs text-gray-400">Revoking token <span className="font-mono text-rose-400">{revokeModalToken.token_id}</span> for employee <span className="text-white font-bold">{revokeModalToken.employee_name}</span> will immediately terminate access.</p>
+
+            <div>
+              <label className="text-xs text-gray-300 block mb-1">Revocation Reason</label>
+              <input
+                type="text"
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                className="w-full px-3 py-2 bg-dark-hover border border-dark-border rounded text-sm text-white"
+              />
+            </div>
+
+            <div className="flex gap-2 justify-end">
+              <button
+                onClick={() => setRevokeModalToken(null)}
+                className="px-4 py-2 bg-dark-hover text-gray-300 rounded text-xs"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleRevokeConfirm}
+                disabled={actionLoading}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded text-xs"
+              >
+                {actionLoading ? 'Revoking...' : 'Revoke Token Now'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOKEN DETAILS MODAL */}
+      {selectedTokenDetails && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="glass p-6 rounded-2xl border border-dark-border bg-dark-card max-w-lg w-full space-y-4">
+            <div className="flex items-center justify-between border-b border-dark-border pb-3">
+              <h3 className="text-base font-bold text-white flex items-center gap-2">
+                <FileText className="w-5 h-5 text-blue-400" />
+                JIT Token Metadata
+              </h3>
+              <button onClick={() => setSelectedTokenDetails(null)} className="text-gray-400 hover:text-white">
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs text-gray-300">
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Token ID:</span>
+                <span className="font-mono text-blue-400 font-bold">{selectedTokenDetails.token_id}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Employee:</span>
+                <span>{selectedTokenDetails.employee_name} ({selectedTokenDetails.employee_id})</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Department:</span>
+                <span>{selectedTokenDetails.department}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Issuer Admin:</span>
+                <span>{selectedTokenDetails.admin_name} ({selectedTokenDetails.admin_id})</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Access Scope:</span>
+                <span>{selectedTokenDetails.access_type}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Status:</span>
+                <span className="font-bold text-emerald-400">{selectedTokenDetails.status}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Issued At:</span>
+                <span>{new Date(selectedTokenDetails.issued_at).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Expires At:</span>
+                <span>{new Date(selectedTokenDetails.expires_at).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-dark-border/40">
+                <span className="text-gray-500">Last Used:</span>
+                <span>{selectedTokenDetails.last_used ? new Date(selectedTokenDetails.last_used).toLocaleString() : 'Never'}</span>
+              </div>
+            </div>
+
+            <div>
+              <span className="text-xs font-bold text-gray-400 block mb-2">Granted Permission Modules ({selectedTokenDetails.granted_permissions?.length || 0}):</span>
+              <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 bg-dark-hover/40 rounded-lg">
+                {selectedTokenDetails.granted_permissions?.map(p => (
+                  <span key={p} className="px-2 py-0.5 bg-blue-500/10 text-blue-300 border border-blue-500/20 text-[10px] rounded">
+                    {p}
+                  </span>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       )}

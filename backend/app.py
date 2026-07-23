@@ -13,22 +13,21 @@ try:
     from backend.trust_score import recalculate_score, run_score_engine_all_users
     from backend.timeline import get_employee_timeline
     from backend.ai_assistant import generate_ai_explanation, generate_employee_investigation_report
-    from backend.jit_pam import (
-        create_jit_token_request, process_jit_approval, revoke_jit_token,
-        get_jit_tokens, get_pam_dashboard_metrics, SENSITIVE_RESOURCES
-    )
+    from backend.gemini_client import gemini_service, get_gemini_api_key
 except ImportError:
     from trust_score import recalculate_score, run_score_engine_all_users
     from timeline import get_employee_timeline
     from ai_assistant import generate_ai_explanation, generate_employee_investigation_report
-    from jit_pam import (
-        create_jit_token_request, process_jit_approval, revoke_jit_token,
-        get_jit_tokens, get_pam_dashboard_metrics, SENSITIVE_RESOURCES
-    )
+    from gemini_client import gemini_service, get_gemini_api_key
+import traceback
 
 app = Flask(__name__)
-# Enable CORS for frontend client port matching (usually 5173 for Vite)
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+# Enable CORS for frontend client port matching (Vite port 5173 / localhost)
+CORS(app, resources={r"/api/*": {
+    "origins": "*",
+    "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    "allow_headers": ["Content-Type", "Authorization", "X-JIT-Token", "X-Access-Token"]
+}}, supports_credentials=True)
 
 # Configure Rate Limiter
 limiter = Limiter(
@@ -60,10 +59,65 @@ if os.path.exists(".env"):
 # Connect to Database via wrapper
 try:
     from backend.db_client import get_db
+    from backend.database.auth_db import (
+        init_auth_db, create_user, get_user_by_email,
+        update_last_login, increment_failed_attempts, verify_user_password, change_user_password
+    )
+    from backend.database.jit_db import init_jit_db
+    from backend.routes.jit_routes import jit_bp
 except ImportError:
     from db_client import get_db
+    from database.auth_db import (
+        init_auth_db, create_user, get_user_by_email,
+        update_last_login, increment_failed_attempts, verify_user_password, change_user_password
+    )
+    from database.jit_db import init_jit_db
+    from routes.jit_routes import jit_bp
 
 db = get_db(MONGODB_URI)
+
+# Initialize Auth & JIT Database & Seed Default Admin Account if missing
+try:
+    init_auth_db(db)
+    init_jit_db(db)
+    if not db.users.find_one({"email": "admin@garuda.ai"}):
+        create_user(
+            full_name="Lead Security Administrator",
+            email="admin@garuda.ai",
+            employee_id="GAR-0001",
+            department="SOC Executive",
+            role="admin",
+            password="password123",
+            db=db
+        )
+except Exception as _e:
+    print("Warning: Auth/JIT DB initialization note:", _e)
+
+# Register JIT Access Management Blueprint & Direct Route Bindings
+print("[DEBUG_LOG] Registering JIT Blueprint")
+app.register_blueprint(jit_bp)
+print("[DEBUG_LOG] app.url_map after JIT blueprint registration:\n", app.url_map)
+try:
+    app.register_blueprint(jit_bp, name="jit_alt", url_prefix="/jit")
+except Exception:
+    pass
+
+try:
+    from backend.routes.jit_routes import (
+        issue_token, verify_token, list_tokens, get_audit_logs, get_dashboard_analytics, get_permissions
+    )
+except ImportError:
+    from routes.jit_routes import (
+        issue_token, verify_token, list_tokens, get_audit_logs, get_dashboard_analytics, get_permissions
+    )
+
+app.add_url_rule("/api/jit/tokens/issue", endpoint="direct_jit_issue", view_func=issue_token, methods=["POST"])
+app.add_url_rule("/api/jit/tokens/verify", endpoint="direct_jit_verify", view_func=verify_token, methods=["POST"])
+app.add_url_rule("/api/jit/tokens", endpoint="direct_jit_tokens", view_func=list_tokens, methods=["GET"])
+app.add_url_rule("/api/jit/audit-logs", endpoint="direct_jit_logs", view_func=get_audit_logs, methods=["GET"])
+app.add_url_rule("/api/jit/dashboard/stats", endpoint="direct_jit_stats", view_func=get_dashboard_analytics, methods=["GET"])
+app.add_url_rule("/api/jit/permissions", endpoint="direct_jit_perms", view_func=get_permissions, methods=["GET"])
+
 
 # Initialize Firebase Admin SDK if active
 firebase_initialized = False
@@ -108,6 +162,127 @@ def require_auth(f):
             
         return f(*args, **kwargs)
     return decorated_func
+
+
+# --- AUTHENTICATION & LOGIN API ROUTES ---
+
+@app.route("/api/auth/register", methods=["POST"])
+def auth_register():
+    """Registers a new user profile with Post-Quantum Cryptography (ML-KEM-768) password protection."""
+    data = request.get_json() or {}
+    full_name = data.get("full_name")
+    email = data.get("email")
+    employee_id = data.get("employee_id")
+    department = data.get("department", "SOC")
+    role = data.get("role", "Analyst")
+    password = data.get("password")
+
+    if not full_name or not email or not employee_id or not password:
+        return jsonify({"success": False, "error": "full_name, email, employee_id, and password are required."}), 400
+
+    try:
+        res = create_user(
+            full_name=full_name,
+            email=email,
+            employee_id=employee_id,
+            department=department,
+            role=role,
+            password=password,
+            db=db
+        )
+        if res.get("success"):
+            return jsonify(res), 201
+        else:
+            return jsonify(res), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Registration failed: {str(e)}"}), 500
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    """Authenticates user against MongoDB 'users' collection using ML-KEM-768 PQC Decapsulation."""
+    data = request.get_json() or {}
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    if not email or not password:
+        return jsonify({"success": False, "error": "Email and password are required."}), 400
+
+    try:
+        user_res = get_user_by_email(email, include_password=True, db=db)
+        if not user_res.get("success") or not user_res.get("user"):
+            return jsonify({"success": False, "error": "Invalid credentials. Please verify your email and password."}), 401
+
+        user = user_res["user"]
+
+        if not user.get("is_active", True):
+            return jsonify({"success": False, "error": "This security account has been disabled by an administrator."}), 403
+
+        if user.get("account_locked", False):
+            return jsonify({"success": False, "error": "Security account locked due to excessive failed attempts. Contact SOC administrator."}), 403
+
+        # Verify password using ML-KEM-768 Post-Quantum Decapsulation & AES-256-GCM Decryption
+        if not verify_user_password(user, password):
+            # Increment failed attempt counter and lock if max reached
+            inc_res = increment_failed_attempts(email, max_attempts=5, db=db)
+            is_locked = inc_res.get("account_locked", False)
+            attempts = inc_res.get("failed_login_attempts", 0)
+
+            if is_locked:
+                return jsonify({
+                    "success": False,
+                    "error": "Account locked due to 5 consecutive failed login attempts. Contact administrator.",
+                    "account_locked": True,
+                    "failed_attempts": attempts
+                }), 403
+            else:
+                return jsonify({
+                    "success": False,
+                    "error": "Invalid credentials. Please verify email and password.",
+                    "account_locked": False,
+                    "failed_attempts": attempts
+                }), 401
+
+        # Authentication successful -> Update last login timestamp & reset failed attempts
+        update_last_login(email, db=db)
+
+        return jsonify({
+            "success": True,
+            "message": "Authentication successful.",
+            "user": {
+                "uid": user["_id"],
+                "email": user["email"],
+                "displayName": user["full_name"],
+                "employee_id": user["employee_id"],
+                "department": user["department"],
+                "role": user["role"]
+            },
+            "token": f"garuda-token-{user['_id']}"
+        }), 200
+
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Authentication server error: {str(e)}"}), 500
+
+
+@app.route("/api/auth/change-password", methods=["POST"])
+def auth_change_password():
+    """Verifies current password and updates to new PQC encrypted password."""
+    data = request.get_json() or {}
+    email = data.get("email", "").strip().lower()
+    current_password = data.get("current_password", "")
+    new_password = data.get("new_password", "")
+
+    if not email or not current_password or not new_password:
+        return jsonify({"success": False, "error": "email, current_password, and new_password are required."}), 400
+
+    try:
+        res = change_user_password(email, current_password, new_password, db=db)
+        if res.get("success"):
+            return jsonify(res), 200
+        else:
+            return jsonify(res), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": f"Password change failed: {str(e)}"}), 500
 
 
 # --- REST API ROUTES ---
@@ -255,6 +430,35 @@ def get_timeline(employee_id):
         return jsonify(timeline)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+@app.route("/api/employees/<employee_id>/events", methods=["POST"])
+@require_auth
+def add_employee_event(employee_id):
+    """Inserts a custom simulated event for an employee."""
+    data = request.json or {}
+    description = data.get("description")
+    event_type = data.get("type", "jit_sim")
+    severity = data.get("severity", "Low")
+    source_dataset = data.get("source_dataset", "jit_control")
+    
+    if not description:
+        return jsonify({"error": "Missing 'description'"}), 400
+        
+    event_doc = {
+        "event_id": f"SIM-JIT-EVT-{uuid.uuid4().hex[:8].upper()}",
+        "employee_id": employee_id,
+        "timestamp": datetime.now(),
+        "type": event_type,
+        "details": {
+            "custom_description": description,
+            "severity": severity
+        },
+        "source_dataset": source_dataset
+    }
+    
+    db.events.insert_one(event_doc)
+    return jsonify({"success": True}), 201
+
 
 @app.route("/api/employees/<employee_id>/trust-score/history", methods=["GET"])
 @require_auth
@@ -587,34 +791,20 @@ def security_chat():
                 return f"Employees in the **{found_dept}** department (showing top 10 of {len(employees)}):\n\n{emp_list}\n\n*This response was generated using local keyword parsing.*"
 
         elif "access" in msg_lower or "jit" in msg_lower or "active" in msg_lower or "pending" in msg_lower or "token" in msg_lower:
-            tokens = get_jit_tokens(db)
-            active = [t for t in tokens if t.get("status") == "active"]
-            pending = [t for t in tokens if t.get("status") == "pending"]
-            
-            if "pending" in msg_lower:
-                lines = [f"- **{t['employee_name']}** ({t['employee_id']}) requested **{t['resource']}** (Risk: {t['risk_level'].upper()})" for t in pending]
-                return f"Pending JIT Privileged Access Requests ({len(pending)} total):\n\n" + ("\n".join(lines) or "No pending approval requests.")
-            else:
-                lines = [f"- **{t['employee_name']}** ({t['employee_id']}) -> **{t['resource']}** (Expires: {t.get('expiry_time', 'N/A')})" for t in active]
-                return f"Currently Active JIT Privileged Access Tokens ({len(active)} active):\n\n" + ("\n".join(lines) or "No active privileged sessions.")
+            return "I am the GarudaAI Assistant. The Just-in-Time simulation indicates all employee lock/unlock statuses are monitored via the JIT tab. Try asking about at-risk employees or specific departments."
 
         # General helper reply
         return (
-            "Hello, I am GarudaAI's interactive assistant. I can query our security database & JIT PAM tokens. Try asking:\n"
-            "- 'Who currently has active access to sensitive resources?'\n"
-            "- 'Show pending privileged access requests'\n"
+            "Hello, I am GarudaAI's interactive assistant. I can query our security database. Try asking:\n"
             "- 'Show employees below score 50'\n"
             "- 'List privileged administrators'\n\n"
             "*This response was generated using local security keyword parsing.*"
         )
 
+    active_api_key = get_gemini_api_key()
     # If Gemini is configured and active
-    if GEMINI_API_KEY:
+    if active_api_key:
         try:
-            import google.generativeai as genai
-            genai.configure(api_key=GEMINI_API_KEY)
-            model = genai.GenerativeModel('gemini-1.5-flash')
-            
             # Fetch summary list of employees and alerts for quick inline lookup
             employees_sample = list(db.employees.find({}, {"_id": 0, "employee_id": 1, "full_name": 1, "department": 1, "current_score": 1}))
             alerts_sample = list(db.alerts.find({}, {"_id": 0, "alert_id": 1, "employee_id": 1, "type": 1, "severity": 1, "status": 1}))
@@ -630,133 +820,35 @@ The analyst asks: "{message}"
 
 Use the provided database context to construct your answer. If the question requires filtering employees or listing specific data, you can answer by detailing who matches. Provide a professional, concise, security-oriented response in markdown format.
 """
-            response = model.generate_content(prompt)
-            return jsonify({"response": response.text})
+            res_text = gemini_service.generate_content(prompt)
+            return jsonify({"response": res_text})
             
         except Exception as e:
-            print(f"Warning: Chat Gemini call failed, running keyword fallback: {e}")
+            exc_type, exc_val, exc_tb = sys.exc_info()
+            tb_str = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+            file_name = exc_tb.tb_frame.f_code.co_filename if exc_tb else "app.py"
+            line_no = exc_tb.tb_lineno if exc_tb else 0
+            print(f"Warning: Chat Gemini call failed at {file_name}:{line_no}, running keyword fallback: {e}\nFull Traceback:\n{tb_str}")
             return jsonify({"response": run_fallback_chat(message)})
             
     else:
         return jsonify({"response": run_fallback_chat(message)})
 
 
-# --- JIT PRIVILEGED ACCESS MANAGEMENT (PAM) ROUTES ---
-
-@app.route("/api/pam/resources", methods=["GET"])
-def get_pam_resources():
-    """Returns the list of sensitive resources supported by JIT PAM."""
-    return jsonify(SENSITIVE_RESOURCES)
-
-@app.route("/api/pam/metrics", methods=["GET"])
-@require_auth
-def get_pam_metrics():
-    """Fetches JIT PAM dashboard metrics (active, pending, expired, revoked counts, avg approval time)."""
-    try:
-        metrics = get_pam_dashboard_metrics(db)
-        return jsonify(metrics)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/pam/tokens", methods=["GET"])
-@require_auth
-def get_pam_tokens():
-    """Fetches list of JIT tokens with optional filters for employee_id and status."""
-    emp_id = request.args.get("employee_id")
-    status = request.args.get("status")
-    try:
-        tokens = get_jit_tokens(db, employee_id=emp_id, status=status)
-        return jsonify(tokens)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/pam/request", methods=["POST"])
-@require_auth
-@limiter.limit("10 per minute")
-def request_jit_access():
-    """Submits a new JIT Privileged Access request, runs AI risk matrix evaluation, and issues token/approval state."""
-    data = request.json or {}
-    emp_id = data.get("employee_id")
-    resource = data.get("resource")
-    purpose = data.get("purpose", "")
-    justification = data.get("justification", "")
-    duration = data.get("duration_minutes", 15)
-
-    if not emp_id or not resource or not justification:
-        return jsonify({"error": "Missing required parameters: 'employee_id', 'resource', 'justification'"}), 400
-
-    try:
-        token_doc, status_code = create_jit_token_request(
-            db=db,
-            employee_id=emp_id,
-            resource=resource,
-            purpose=purpose,
-            justification=justification,
-            duration_minutes=duration
-        )
-        # Format dates for JSON return
-        for date_key in ["generated_time", "request_time", "expiry_time"]:
-            if isinstance(token_doc.get(date_key), datetime):
-                token_doc[date_key] = token_doc[date_key].strftime("%Y-%m-%d %H:%M:%S")
-
-        return jsonify(token_doc), status_code
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/pam/approve", methods=["POST"])
-@require_auth
-def approve_jit_request():
-    """Approves or rejects a pending JIT request (Role-gated for Manager / Security / Admin)."""
-    data = request.json or {}
-    token_id = data.get("token_id")
-    approver_id = data.get("approver_id", "ANALYST_ADMIN")
-    approver_role = data.get("approver_role", "admin")
-    action = data.get("action", "approve")  # 'approve' or 'reject'
-    notes = data.get("notes", "")
-
-    if not token_id or not action:
-        return jsonify({"error": "Missing required parameters 'token_id' and 'action'"}), 400
-
-    try:
-        res, status_code = process_jit_approval(
-            db=db,
-            token_id=token_id,
-            approver_id=approver_id,
-            approver_role=approver_role,
-            action=action,
-            notes=notes
-        )
-        return jsonify(res), status_code
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/pam/revoke", methods=["POST"])
-@require_auth
-def revoke_jit_access():
-    """Emergency Kill-Switch: Instantly revokes an active JIT token (Role-gated for Security / Admin)."""
-    data = request.json or {}
-    token_id = data.get("token_id")
-    revoker_id = data.get("revoker_id", "SECURITY_ADMIN")
-    revoker_role = data.get("revoker_role", "admin")
-    reason = data.get("reason", "Emergency Administrative Kill-Switch Triggered")
-
-    if not token_id:
-        return jsonify({"error": "Missing required parameter 'token_id'"}), 400
-
-    try:
-        res, status_code = revoke_jit_token(
-            db=db,
-            token_id=token_id,
-            revoker_id=revoker_id,
-            revoker_role=revoker_role,
-            reason=reason
-        )
-        return jsonify(res), status_code
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
 # Start Server
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    import flask
+    print("\n===================================================")
+    print("       GARUDAAI BACKEND API SERVER INITIALIZING    ")
+    print("===================================================")
+    print(f"[STARTUP] Current Working Directory: {os.getcwd()}")
+    print(f"[STARTUP] Backend App Entry File:   {os.path.abspath(__file__)}")
+    print(f"[STARTUP] Python Executable:         {sys.executable}")
+    print(f"[STARTUP] Flask Version:             {flask.__version__}")
+    print("[STARTUP] Registered Routes:")
+    for rule in app.url_map.iter_rules():
+        print(f"  -> {rule.methods} {rule.rule} => {rule.endpoint}")
+    print("[STARTUP] JIT Access Blueprint:      LOADED & REGISTERED")
+    print("===================================================\n")
+    app.run(host="0.0.0.0", port=port, debug=True, use_reloader=True)

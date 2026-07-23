@@ -343,7 +343,6 @@ class MockDatabase:
         self.trust_scores = MockCollection("trust_scores.json")
         self.alerts = MockCollection("alerts.json")
         self.simulations = MockCollection("simulations.json")
-        self.jit_tokens = MockCollection("jit_tokens.json")
         self.users = MockCollection("users.json")
         self._collections = {
             "employees": self.employees,
@@ -351,7 +350,6 @@ class MockDatabase:
             "trust_scores": self.trust_scores,
             "alerts": self.alerts,
             "simulations": self.simulations,
-            "jit_tokens": self.jit_tokens,
             "users": self.users,
         }
 
@@ -373,7 +371,10 @@ class MockDatabase:
         return coll
 
 
+_mock_db_instance = None
+
 def get_db(mongodb_uri=None):
+    global _mock_db_instance
     if not mongodb_uri:
         mongodb_uri = os.environ.get("MONGODB_URI", "mongodb://localhost:27017/garudaai")
         if os.path.exists(".env"):
@@ -391,5 +392,7 @@ def get_db(mongodb_uri=None):
         return client.get_database()
     except Exception:
         print("Database Connected: Fallback File-Based JSON Database (Active)")
-        return MockDatabase()
+        if _mock_db_instance is None:
+            _mock_db_instance = MockDatabase()
+        return _mock_db_instance
 
