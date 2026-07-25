@@ -173,11 +173,66 @@ def create_jit_token(
     # Automatically trigger auto-expiration check on pending tokens
     auto_expire_tokens(db=db)
 
-    # Validate access type and permissions
-    if access_type == "Full Access":
+    # Validate access type parameter for arrays or dual selection attempts
+    if isinstance(access_type, (list, tuple, set)):
+        items_upper = [str(x).upper() for x in access_type]
+        if ("LIMITED" in items_upper or "LIMITED ACCESS" in items_upper) and ("FULL" in items_upper or "FULL ACCESS" in items_upper):
+            raise ValueError("Invalid permission configuration: An employee cannot have Limited and Full Access simultaneously.")
+        access_type = access_type[0] if access_type else "FULL"
+
+    access_type_str = str(access_type).strip()
+    access_type_upper = access_type_str.upper()
+
+    if access_type_upper in ["FULL", "FULL ACCESS"]:
+        access_level = "FULL"
+        access_type_display = "Full Access"
         permissions = list(ALL_JIT_PERMISSIONS)
+    elif access_type_upper in ["LIMITED", "LIMITED ACCESS"]:
+        access_level = "LIMITED"
+        access_type_display = "Limited Access"
+        permissions = [p for p in (granted_permissions or []) if p in ALL_JIT_PERMISSIONS]
     else:
-        permissions = [p for p in granted_permissions if p in ALL_JIT_PERMISSIONS]
+        raise ValueError(f"Invalid access level '{access_type}'. Must be 'LIMITED' or 'FULL'.")
+
+    # Rejection check if both permissions or access levels are supplied
+    if isinstance(granted_permissions, list):
+        gp_upper = [str(p).upper() for p in granted_permissions]
+        if "LIMITED" in gp_upper and "FULL" in gp_upper:
+            raise ValueError("Invalid permission configuration: An employee cannot have Limited and Full Access simultaneously.")
+
+    # Remove any existing active JIT tokens with conflicting access level for this employee
+    existing_active = list(db.jit_tokens.find({
+        "employee_id": employee_id,
+        "status": "Active"
+    }))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for active_t in existing_active:
+        prev_level = active_t.get("accessLevel") or ("FULL" if active_t.get("access_type") == "Full Access" else "LIMITED")
+        if prev_level != access_level:
+            db.jit_tokens.update_one(
+                {"token_id": active_t["token_id"]},
+                {"$set": {
+                    "status": "Revoked",
+                    "revoked_at": now_iso,
+                    "updated_at": now_iso,
+                    "revocation_reason": f"Superseded by new {access_level} access assignment"
+                }}
+            )
+            create_audit_log(
+                event_type="Token Revoked",
+                employee_id=employee_id,
+                employee_name=employee_name,
+                admin_id=admin_id,
+                admin_name=admin_name,
+                token_id=active_t["token_id"],
+                ip_address=ip_address,
+                device_info=device_info,
+                browser=browser,
+                success=True,
+                notes=f"Revoked existing {prev_level} token. Employee switched to {access_level} access level.",
+                db=db
+            )
 
     plain_token = generate_secure_token()
     token_hash_val = hash_token(plain_token)
@@ -190,12 +245,17 @@ def create_jit_token(
         "token_id": token_id,
         "token_hash": token_hash_val,
         "employee_id": employee_id,
+        "employeeId": employee_id,
         "employee_name": employee_name,
         "department": department or "N/A",
         "admin_id": admin_id,
         "admin_name": admin_name,
-        "access_type": access_type,
+        "generated_by": admin_name,
+        "access_type": access_type_display,
+        "accessLevel": access_level,
         "granted_permissions": permissions,
+        "duration": float(duration_minutes),
+        "duration_minutes": float(duration_minutes),
         "status": "Active",
         "issued_at": now.isoformat(),
         "expires_at": expires_at.isoformat(),
@@ -206,6 +266,8 @@ def create_jit_token(
     }
 
     db.jit_tokens.insert_one(token_doc)
+
+    logger.info(f"[DEBUG_JIT_PIPELINE] Token Created in DB -> ID: {token_id}, Employee: {employee_id}, Scope: {access_type_display}, Duration: {duration_minutes}m, Expiry: {expires_at.isoformat()}, Permissions: {len(permissions)}")
 
     # Permanent Audit Logging
     create_audit_log(
@@ -219,7 +281,7 @@ def create_jit_token(
         device_info=device_info,
         browser=browser,
         success=True,
-        notes=f"Issued {access_type} token valid for {duration_minutes} minutes with {len(permissions)} permissions.",
+        notes=f"Issued {access_level} ({access_type_display}) token valid for {duration_minutes} minutes with {len(permissions)} permissions.",
         db=db
     )
 
@@ -552,15 +614,24 @@ def get_jit_audit_logs(
     result.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
     return result
 
-def get_jit_dashboard_stats(db=None) -> Dict[str, Any]:
-    """Calculates comprehensive metrics for the JIT Dashboard."""
+def get_jit_dashboard_stats(employee_id: Optional[str] = None, db=None) -> Dict[str, Any]:
+    """Calculates comprehensive metrics for the JIT Dashboard based on Permanent Audit Trail and Tokens."""
     if db is None:
         db = get_db()
 
     auto_expire_tokens(db=db)
 
-    tokens = list(db.jit_tokens.find())
-    logs = list(db.jit_audit_logs.find())
+    filter_dict = {}
+    if employee_id:
+        filter_dict["employee_id"] = employee_id
+
+    tokens = list(db.jit_tokens.find(filter_dict))
+    logs = list(db.jit_audit_logs.find(filter_dict))
+
+    # Derive metrics from Permanent JIT Security Audit Trail & DB tokens
+    issued_logs = [l for l in logs if l.get("event_type") == "Token Issued"]
+    revoked_logs = [l for l in logs if l.get("event_type") == "Token Revoked"]
+    expired_logs = [l for l in logs if l.get("event_type") == "Token Expired"]
 
     total_tokens = len(tokens)
     active_tokens = sum(1 for t in tokens if t.get("status") == "Active")
@@ -582,21 +653,54 @@ def get_jit_dashboard_stats(db=None) -> Dict[str, Any]:
     recently_used = [serialize_doc(t) for t in sorted_used[:5]]
 
     perm_counts: Dict[str, int] = {p: 0 for p in ALL_JIT_PERMISSIONS}
-    for t in tokens:
-        for p in t.get("granted_permissions", []):
-            if p in perm_counts:
-                perm_counts[p] += 1
+    active_tokens_list = [t for t in tokens if t.get("status") == "Active"]
+
+    if active_tokens_list:
+        for t in active_tokens_list:
+            for p in t.get("granted_permissions", []):
+                if p in perm_counts:
+                    perm_counts[p] += 1
+    elif employee_id:
+        emp_rec = db.employees.find_one({"employee_id": employee_id})
+        emp_score = float(emp_rec.get("current_score", 100.0)) if emp_rec else 100.0
+        if emp_score >= 30.0:
+            perm_counts = {p: 1 for p in ALL_JIT_PERMISSIONS}
+    else:
+        perm_counts = {p: 1 for p in ALL_JIT_PERMISSIONS}
 
     durations = []
     for t in tokens:
-        try:
-            iss = datetime.fromisoformat(t["issued_at"])
-            exp = datetime.fromisoformat(t["expires_at"])
-            durations.append((exp - iss).total_seconds() / 60.0)
-        except Exception:
-            pass
+        if t.get("duration") is not None:
+            durations.append(float(t["duration"]))
+        elif t.get("duration_minutes") is not None:
+            durations.append(float(t["duration_minutes"]))
+        else:
+            try:
+                iss = datetime.fromisoformat(t["issued_at"])
+                exp = datetime.fromisoformat(t["expires_at"])
+                durations.append((exp - iss).total_seconds() / 60.0)
+            except Exception:
+                pass
 
     avg_duration_min = round(sum(durations) / len(durations), 1) if durations else 0.0
+
+    now_utc = datetime.now(timezone.utc)
+    remaining_times = []
+    for t in tokens:
+        if t.get("status") == "Active" and t.get("expires_at"):
+            try:
+                exp_dt = datetime.fromisoformat(t["expires_at"])
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                rem_min = (exp_dt - now_utc).total_seconds() / 60.0
+                if rem_min > 0:
+                    remaining_times.append(rem_min)
+            except Exception:
+                pass
+
+    avg_remaining_min = round(sum(remaining_times) / len(remaining_times), 1) if remaining_times else 0.0
+
+    logger.info(f"[DEBUG_JIT_PIPELINE] Dashboard Stats Calculated -> Total: {total_tokens}, Active: {active_tokens}, Expired: {expired_tokens}, Revoked: {revoked_tokens}, Avg Duration: {avg_duration_min}m, Avg Remaining: {avg_remaining_min}m")
 
     return {
         "total_tokens": total_tokens,
@@ -604,6 +708,7 @@ def get_jit_dashboard_stats(db=None) -> Dict[str, Any]:
         "expired_tokens": expired_tokens,
         "revoked_tokens": revoked_tokens,
         "average_session_duration_minutes": avg_duration_min,
+        "average_remaining_time_minutes": avg_remaining_min,
         "recently_issued": recently_issued,
         "recently_used": recently_used,
         "permission_distribution": perm_counts,

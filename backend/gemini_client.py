@@ -287,7 +287,8 @@ class GeminiService:
 
     def generate_content(self, prompt, model_name=None, retries=2):
         """
-        Generates text content using Google Gemini with automatic recovery retries.
+        Generates text content using Google Gemini via the AI API Gateway layer
+        with multi-key failover, load balancing, health monitoring, and backoff retries.
         
         Args:
             prompt (str): Text prompt for Gemini.
@@ -298,85 +299,18 @@ class GeminiService:
             str: Generated response text.
         """
         target_model = model_name or self.default_model
-        
-        # Perform recovery loop
-        attempt = 0
-        last_exception = None
-        
-        while attempt <= retries:
-            attempt += 1
-            try:
-                if not self._initialized or self.client is None:
-                    # Attempt initial client setup
-                    force_pure = (attempt > 1 or sys.version_info >= (3, 14))
-                    self.initialize_client(force_pure_python=force_pure)
 
-                # Execute call using official google-genai API
-                response = self.client.models.generate_content(
-                    model=target_model,
-                    contents=prompt
-                )
-                
-                if response and hasattr(response, "text") and response.text:
-                    return response.text
-                elif response and hasattr(response, "candidates") and response.candidates:
-                    # Fallback text extraction if text property is wrapped
-                    return str(response.candidates[0])
-                else:
-                    raise APIError("Gemini API returned an empty or unparseable response.")
+        try:
+            from backend.ai_gateway import ai_gateway
+        except ImportError:
+            from ai_gateway import ai_gateway
 
-            except Exception as e:
-                cat_exc, full_tb, file_name, line_no = classify_exception(e)
-                last_exception = cat_exc
-                
-                logger.error(
-                    f"Gemini call failed (Attempt {attempt}/{retries + 1}) at {file_name}:{line_no}:\n"
-                    f"Category: {type(cat_exc).__name__}\n"
-                    f"Error: {cat_exc}\n"
-                    f"Traceback:\n{full_tb}"
-                )
-
-                # Automatic recovery strategy based on error classification
-                if attempt <= retries:
-                    logger.info(f"Initiating automatic recovery for attempt {attempt + 1}...")
-                    
-                    if isinstance(cat_exc, DependencyError):
-                        logger.info("Dependency/Metaclass error detected. Resetting client with pure-python protobuf...")
-                        os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-                        # Only reset self.client if it's not a mock object in tests
-                        if self._initialized and not hasattr(self.client, "_is_mock"):
-                            try:
-                                self.initialize_client(force_pure_python=True)
-                            except Exception:
-                                pass
-
-                    elif isinstance(cat_exc, APIError) or "model" in str(cat_exc).lower() or "404" in str(cat_exc):
-                        # Add brief pause for temporary 503/429 rate limit spikes
-                        time.sleep(1.0)
-                        # Switch model in sequence: gemini-3.6-flash -> gemini-3.5-flash -> gemini-2.0-flash -> gemini-flash-latest
-                        if target_model == "gemini-3.6-flash":
-                            logger.info("Switching model from gemini-3.6-flash to gemini-3.5-flash for recovery...")
-                            target_model = "gemini-3.5-flash"
-                        elif target_model == "gemini-3.5-flash":
-                            logger.info("Switching model to gemini-2.0-flash for recovery...")
-                            target_model = "gemini-2.0-flash"
-                        elif target_model == "gemini-2.0-flash":
-                            logger.info("Switching model to gemini-flash-latest for recovery...")
-                            target_model = "gemini-flash-latest"
-                        elif target_model != "gemini-3.6-flash":
-                            logger.info("Resetting model to gemini-3.6-flash for recovery...")
-                            target_model = "gemini-3.6-flash"
-                    
-                    elif isinstance(cat_exc, NetworkError):
-                        logger.info("Network glitch detected. Sleeping 1 second before retry...")
-                        time.sleep(1.0)
-                    
-                    elif isinstance(cat_exc, AuthenticationError):
-                        logger.error("Authentication error cannot be resolved automatically.")
-                        break
-
-        # If all recovery retries fail, raise the categorized exception
-        raise last_exception or GeminiRuntimeError("Gemini generation failed after all recovery attempts.")
+        try:
+            return ai_gateway.execute_content_generation(prompt, model_name=target_model)
+        except Exception as e:
+            cat_exc, full_tb, file_name, line_no = classify_exception(e)
+            logger.error(f"AI Gateway request failed: {cat_exc}\n{full_tb}")
+            return "AI service is temporarily unavailable. Please try again in a few moments."
 
 
 # Singleton service instance for application-wide reuse

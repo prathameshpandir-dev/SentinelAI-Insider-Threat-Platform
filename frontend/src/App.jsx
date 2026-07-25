@@ -2,11 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   Shield, ShieldAlert, ShieldCheck, Search, Users, User, Clock, 
   AlertTriangle, FileText, HardDrive, Mail, Globe, Key, KeyRound, Lock, CheckCircle2, Terminal, 
-  RefreshCw, Send, Brain, ChevronRight, Activity, Cpu, AlertCircle, Info, LogOut, Sun, Moon
+  RefreshCw, Send, Brain, ChevronRight, Activity, Cpu, AlertCircle, Info, LogOut, Sun, Moon, Box, Fingerprint, Server
 } from 'lucide-react';
 import { Chart } from 'chart.js/auto';
 import LoginPage from './components/LoginPage';
 import JitPamDashboard from './components/JitPamDashboard';
+import SandboxDashboard from './components/SandboxDashboard';
+import HumanIdentityDashboard from './components/HumanIdentityDashboard';
+import RbacUserManagementModal from './components/RbacUserManagementModal';
+import AuditLogsView from './components/AuditLogsView';
 import { auth, signOut, onAuthStateChanged, isFirebaseConfigured } from './firebase';
 
 const API_BASE = 'http://localhost:5000/api';
@@ -15,6 +19,14 @@ export default function App() {
   // Authentication State
   const [authUser, setAuthUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+
+  // RBAC User Management & Escalation Modal States
+  const [showUserMgmtModal, setShowUserMgmtModal] = useState(false);
+  const [showEscalateModal, setShowEscalateModal] = useState(false);
+  const [escalateSummary, setEscalateSummary] = useState('');
+  const [escalateThreatLevel, setEscalateThreatLevel] = useState('High');
+  const [escalateLoading, setEscalateLoading] = useState(false);
+  const [escalateMsg, setEscalateMsg] = useState('');
 
   // Change Password Modal State
   const [showChangePassModal, setShowChangePassModal] = useState(false);
@@ -66,7 +78,7 @@ export default function App() {
   const [loadingReport, setLoadingReport] = useState(false);
   const [chatMessage, setChatMessage] = useState('');
   const [chatHistory, setChatHistory] = useState([
-    { role: 'assistant', text: 'Hello, I am the GarudaAI Analyst Assistant. You can ask me to list at-risk employees or query specific departments.' }
+    { role: 'assistant', text: "Hi! I'm Garuda AI, your AI-powered cybersecurity and FinTech assistant. How can I help you today?" }
   ]);
   const [sendingChat, setSendingChat] = useState(false);
   
@@ -76,10 +88,14 @@ export default function App() {
 
   const cleanDept = (deptStr) => {
     if (!deptStr) return '';
-    if (deptStr.includes(' - ')) {
-      return deptStr.split(' - ')[1].trim();
+    let s = String(deptStr);
+    if (s.includes(' - ')) {
+      s = s.split(' - ')[1].trim();
+    } else {
+      s = s.trim();
     }
-    return deptStr.trim();
+    if (!s || /^\d+$/.test(s)) return '';
+    return s;
   };
 
   const chartRef = useRef(null);
@@ -311,28 +327,67 @@ export default function App() {
     }
   }, [selectedEmp?.current_score, criticalThreshold, employeeLocks]);
 
-  // Admin Just-in-Time Access Token Generation
   // Admin Just-in-Time Access Token Generation (MongoDB API & Fallback)
-  const handleGenerateJitToken = async (empId) => {
-    if (!selectedEmp) return;
+  const handleGenerateJitToken = async (empId, tokenDataOrAccessType = 'Full Access', grantedPermissions = null, presetDuration = '1 Hour', customDuration = null) => {
+    if (!selectedEmp && !empId) return;
+
+    // If a complete issued token document was passed from JitPamDashboard, register it in state directly
+    if (typeof tokenDataOrAccessType === 'object' && tokenDataOrAccessType !== null) {
+      const existingDoc = tokenDataOrAccessType;
+      const tokenObj = {
+        tokenId: existingDoc.token_id || existingDoc.tokenId,
+        token: existingDoc.secure_token || existingDoc.plain_token || existingDoc.token,
+        createdAt: Date.now(),
+        expiresAt: new Date(existingDoc.expires_at || Date.now() + 3600000).getTime(),
+        generatedTime: new Date(existingDoc.issued_at || Date.now()).toLocaleTimeString(),
+        expiryTime: new Date(existingDoc.expires_at || Date.now() + 3600000).toLocaleTimeString(),
+        generatedBy: existingDoc.admin_name || existingDoc.generated_by || 'Admin',
+        employeeName: existingDoc.employee_name || selectedEmp?.full_name,
+        employeeId: empId || existingDoc.employee_id,
+        accessLevel: existingDoc.accessLevel || (existingDoc.access_type === 'Limited Access' ? 'LIMITED' : 'FULL'),
+        access_type: existingDoc.access_type || 'Full Access',
+        riskLevel: 'Critical',
+        score: selectedEmp?.current_score ?? 100,
+        status: existingDoc.status || 'Active',
+        grantedPermissions: existingDoc.granted_permissions || []
+      };
+
+      setEmployeeLocks(prev => ({
+        ...prev,
+        [empId]: {
+          ...prev[empId],
+          token: tokenObj
+        }
+      }));
+
+      logTimelineEvent(empId, "• JIT Token Issued (MongoDB Persistent)", "Info");
+      return { success: true, token: tokenObj.token };
+    }
+
+    const requestedAccessType = typeof tokenDataOrAccessType === 'string' ? tokenDataOrAccessType : 'Full Access';
+    const levelStr = requestedAccessType === 'Limited Access' ? 'LIMITED' : 'FULL';
+    const permissionsToGrant = grantedPermissions || (levelStr === 'FULL' ? [
+      "Dashboard", "Employee List", "Investigations", "AI Investigation", 
+      "Reports", "Analytics", "Activity Timeline", "Trust Score", 
+      "Alerts", "User Management", "Settings", "Export Data", 
+      "Audit Logs", "Model Management", "Dataset Upload", "System Configuration"
+    ] : ["Dashboard", "AI Investigation"]);
+
     try {
       const response = await fetch(`${API_BASE}/jit/tokens/issue`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employee_id: empId,
-          employee_name: selectedEmp.full_name,
-          department: selectedEmp.functional_unit || selectedEmp.department || 'SOC Division',
+          employee_name: selectedEmp?.full_name || `Employee ${empId}`,
+          department: selectedEmp?.functional_unit || selectedEmp?.department || 'SOC Division',
           admin_id: authUser?.uid || 'GAR-0001',
           admin_name: authUser?.displayName || 'Lead Security Administrator',
-          access_type: 'Full Access',
-          granted_permissions: [
-            "Dashboard", "Employee List", "Investigations", "AI Investigation", 
-            "Reports", "Analytics", "Activity Timeline", "Trust Score", 
-            "Alerts", "User Management", "Settings", "Export Data", 
-            "Audit Logs", "Model Management", "Dataset Upload", "System Configuration"
-          ],
-          preset_duration: '1 Hour'
+          access_type: requestedAccessType,
+          accessLevel: levelStr,
+          granted_permissions: permissionsToGrant,
+          preset_duration: presetDuration,
+          custom_duration: customDuration
         })
       });
 
@@ -348,8 +403,10 @@ export default function App() {
           generatedBy: data.token.admin_name,
           employeeName: data.token.employee_name,
           employeeId: empId,
+          accessLevel: data.token.accessLevel || levelStr,
+          access_type: data.token.access_type || requestedAccessType,
           riskLevel: 'Critical',
-          score: selectedEmp.current_score || 0,
+          score: selectedEmp?.current_score ?? 100,
           status: 'Active',
           grantedPermissions: data.token.granted_permissions
         };
@@ -390,7 +447,7 @@ export default function App() {
       employeeName: selectedEmp.full_name,
       employeeId: empId,
       riskLevel: 'Critical',
-      score: selectedEmp.current_score || 0,
+      score: selectedEmp?.current_score ?? 100,
       status: 'Active'
     };
 
@@ -621,6 +678,15 @@ export default function App() {
   };
 
   // API Call Implementations
+  const getHeaders = () => {
+    const headers = { 'Content-Type': 'application/json' };
+    const token = localStorage.getItem('garuda_token');
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return headers;
+  };
+
   const fetchHealth = async () => {
     try {
       const res = await fetch(`${API_BASE}/health`);
@@ -633,10 +699,10 @@ export default function App() {
 
   const fetchDepartments = async () => {
     try {
-      const res = await fetch(`${API_BASE}/departments`);
+      const res = await fetch(`${API_BASE}/departments`, { headers: getHeaders() });
       const data = await res.json();
       if (Array.isArray(data)) {
-        const cleaned = Array.from(new Set(data.map(item => cleanDept(item))));
+        const cleaned = Array.from(new Set(data.map(item => cleanDept(item)).filter(Boolean)));
         setDepartmentsList(cleaned);
       }
     } catch (e) {
@@ -647,14 +713,16 @@ export default function App() {
   const fetchEmployees = async () => {
     setLoadingEmployees(true);
     try {
-      const res = await fetch(`${API_BASE}/employees`);
+      const res = await fetch(`${API_BASE}/employees`, { headers: getHeaders() });
       const data = await res.json();
-      setEmployees(data);
-      if (data.length > 0 && !selectedEmp) {
-        setSelectedEmp(data[0]);
+      const empList = Array.isArray(data) ? data : (data.employees || []);
+      setEmployees(empList);
+      if (empList.length > 0 && !selectedEmp) {
+        setSelectedEmp(empList[0]);
       }
     } catch (e) {
       console.error('Error fetching employees', e);
+      setEmployees([]);
     } finally {
       setLoadingEmployees(false);
     }
@@ -662,15 +730,17 @@ export default function App() {
 
   const fetchAlerts = async () => {
     try {
-      const res = await fetch(`${API_BASE}/alerts`);
+      const res = await fetch(`${API_BASE}/alerts`, { headers: getHeaders() });
       const data = await res.json();
-      setAlerts(data);
-      if (data.length > 0 && !selectedAlert) {
-        setSelectedAlert(data[0]);
-        fetchAIExplanation(data[0].alert_id);
+      const alertList = Array.isArray(data) ? data : (data.alerts || []);
+      setAlerts(alertList);
+      if (alertList.length > 0 && !selectedAlert) {
+        setSelectedAlert(alertList[0]);
+        fetchAIExplanation(alertList[0].alert_id);
       }
     } catch (e) {
       console.error('Error fetching alerts', e);
+      setAlerts([]);
     }
   };
 
@@ -678,16 +748,18 @@ export default function App() {
     setLoadingTimeline(true);
     try {
       // Fetch timeline
-      const tRes = await fetch(`${API_BASE}/employees/${empId}/timeline`);
+      const tRes = await fetch(`${API_BASE}/employees/${empId}/timeline`, { headers: getHeaders() });
       const tData = await tRes.json();
-      setTimeline(tData);
+      setTimeline(Array.isArray(tData) ? tData : []);
 
       // Fetch history
-      const hRes = await fetch(`${API_BASE}/employees/${empId}/trust-score/history`);
+      const hRes = await fetch(`${API_BASE}/employees/${empId}/trust-score/history`, { headers: getHeaders() });
       const hData = await hRes.json();
-      setScoreHistory(hData);
+      setScoreHistory(Array.isArray(hData) ? hData : []);
     } catch (e) {
       console.error('Error fetching employee details', e);
+      setTimeline([]);
+      setScoreHistory([]);
     } finally {
       setLoadingTimeline(false);
     }
@@ -697,7 +769,7 @@ export default function App() {
     setLoadingReport(true);
     setAiReport('');
     try {
-      const res = await fetch(`${API_BASE}/alerts/${alertId}/explanation`);
+      const res = await fetch(`${API_BASE}/alerts/${alertId}/explanation`, { headers: getHeaders() });
       const data = await res.json();
       setAiReport(data.explanation);
     } catch (e) {
@@ -712,7 +784,7 @@ export default function App() {
     setLoadingReport(true);
     setAiReport('');
     try {
-      const res = await fetch(`${API_BASE}/employees/${empId}/investigation`);
+      const res = await fetch(`${API_BASE}/employees/${empId}/investigation`, { headers: getHeaders() });
       const data = await res.json();
       setAiReport(data.report);
     } catch (e) {
@@ -730,13 +802,15 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/simulate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getHeaders(),
         body: JSON.stringify({
           scenario: selectedScenario,
           employee_id: selectedEmp.employee_id
         })
       });
       const data = await res.json();
+      console.log('[DEV_LOG] Simulation API Response:', data);
+      console.log('[DEV_LOG] Frontend Received Value (Trust Score):', data.new_score);
       
       // Update UI components
       await fetchEmployees();
@@ -768,7 +842,7 @@ export default function App() {
   const handleResetDemo = async () => {
     setResetting(true);
     try {
-      await fetch(`${API_BASE}/reset`, { method: 'POST' });
+      await fetch(`${API_BASE}/reset`, { method: 'POST', headers: getHeaders() });
       await fetchEmployees();
       await fetchAlerts();
       if (selectedEmp) {
@@ -795,7 +869,7 @@ export default function App() {
     try {
       const res = await fetch(`${API_BASE}/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getHeaders(),
         body: JSON.stringify({ message: userMsg })
       });
       const data = await res.json();
@@ -830,6 +904,7 @@ export default function App() {
       case 'http': return <Globe className="w-4 h-4 text-emerald-400" />;
       case 'email': return <Mail className="w-4 h-4 text-indigo-400" />;
       case 'privilege': return <Terminal className="w-4 h-4 text-rose-400" />;
+      case 'sandbox': return <Box className="w-4 h-4 text-cyan-400" />;
       default: return <Info className="w-4 h-4 text-gray-400" />;
     }
   };
@@ -852,8 +927,9 @@ export default function App() {
   // Unauthenticated Guard
   if (authLoading) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-dark-bg text-blue-500 font-sans">
-        <RefreshCw className="w-8 h-8 animate-spin" />
+      <div className="flex flex-col h-screen w-screen items-center justify-center bg-dark-bg text-blue-500 font-sans gap-3">
+        <img src="/garuda-logo.png" alt="Garuda AI Logo" className="w-16 h-16 object-contain animate-pulse" />
+        <span className="text-xs text-gray-400 font-semibold tracking-widest uppercase">Initializing Garuda AI Platform...</span>
       </div>
     );
   }
@@ -869,10 +945,10 @@ export default function App() {
       <aside className="w-80 flex flex-col border-r border-dark-border bg-dark-card/50">
         
         {/* Branding header */}
-        <div className="p-5 border-b border-dark-border flex items-center gap-3">
-          <Shield className="w-7 h-7 text-blue-500 animate-pulse" />
+        <div className="p-4 border-b border-dark-border flex items-center gap-3">
+          <img src="/garuda-logo.png" alt="Garuda AI Logo" className="w-10 h-10 object-contain filter drop-shadow-sm shrink-0" />
           <div>
-            <h1 className="text-xl font-bold tracking-wider text-white">GARUDA<span className="text-blue-500">AI</span></h1>
+            <h1 className="text-lg font-black tracking-wider text-white">GARUDA<span className="text-blue-500">AI</span></h1>
             <p className="text-[10px] text-gray-500 uppercase tracking-widest font-semibold">Insider Threat Intelligence</p>
           </div>
         </div>
@@ -947,7 +1023,7 @@ export default function App() {
           ) : (
             filteredEmployees.map(emp => {
               const isSelected = selectedEmp?.employee_id === emp.employee_id;
-              const hasAlert = alerts.some(a => a.employee_id === emp.employee_id);
+              const hasAlert = Array.isArray(alerts) && alerts.some(a => a && a.employee_id === emp.employee_id);
               
               return (
                 <button
@@ -997,30 +1073,76 @@ export default function App() {
         
         {/* Top Header controls */}
         <header className="p-4 border-b border-dark-border bg-dark-card/30 flex justify-between items-center">
-          <div className="flex items-center gap-1 bg-dark-bg/80 p-1 rounded-lg border border-dark-border">
-            <button
-              onClick={() => setActiveTab('threat_console')}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer ${
-                activeTab === 'threat_console' 
-                  ? 'bg-blue-600 text-white shadow-md' 
-                  : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5" />
-              Threat Analysis Console
-            </button>
+          <div className="flex items-center gap-1 bg-dark-bg/80 p-1 rounded-lg border border-dark-border overflow-x-auto max-w-4xl">
+            {(authUser?.role === 'CEO' || authUser?.role === 'Security Manager' || authUser?.role === 'Security Analyst' || authUser?.role === 'HR' || (authUser?.permissions || []).includes('view_dashboard') || (authUser?.permissions || []).includes('view_employees')) && (
+              <button
+                onClick={() => setActiveTab('threat_console')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === 'threat_console' 
+                    ? 'bg-blue-600 text-white shadow-md' 
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                {authUser?.role === 'HR' ? 'Employee Profiles & Trust Scores' : 'Threat Analysis Console'}
+              </button>
+            )}
 
-            <button
-              onClick={() => setActiveTab('jit_pam')}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer ${
-                activeTab === 'jit_pam' 
-                  ? 'bg-blue-600 text-white shadow-md' 
-                  : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
-              }`}
-            >
-              <Key className="w-3.5 h-3.5" />
-              JIT Security Governance
-            </button>
+            {(authUser?.role === 'CEO' || authUser?.role === 'Security Manager' || (authUser?.permissions || []).includes('generate_jit_tokens')) && (
+              <button
+                onClick={() => setActiveTab('jit_pam')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === 'jit_pam' 
+                    ? 'bg-blue-600 text-white shadow-md' 
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+                }`}
+              >
+                <Key className="w-3.5 h-3.5" />
+                JIT Security Governance
+              </button>
+            )}
+
+            {(authUser?.role === 'CEO' || authUser?.role === 'Security Manager' || authUser?.role === 'Security Analyst' || (authUser?.permissions || []).includes('sandbox')) && (
+              <button
+                onClick={() => setActiveTab('sandbox')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === 'sandbox' 
+                    ? 'bg-blue-600 text-white shadow-md' 
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+                }`}
+              >
+                <Box className="w-3.5 h-3.5 text-cyan-400" />
+                AI Sandbox Verification
+              </button>
+            )}
+
+            {(authUser?.role === 'CEO' || authUser?.role === 'Security Manager' || authUser?.role === 'Security Analyst' || (authUser?.permissions || []).includes('identity_monitoring')) && (
+              <button
+                onClick={() => setActiveTab('human_identity')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === 'human_identity' 
+                    ? 'bg-blue-600 text-white shadow-md' 
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+                }`}
+              >
+                <Fingerprint className="w-3.5 h-3.5 text-emerald-400" />
+                Human Identity Monitoring
+              </button>
+            )}
+
+            {(authUser?.role === 'CEO' || authUser?.role === 'Security Manager' || (authUser?.permissions || []).includes('audit_logs')) && (
+              <button
+                onClick={() => setActiveTab('audit_logs')}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-semibold tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                  activeTab === 'audit_logs' 
+                    ? 'bg-amber-600 text-white shadow-md' 
+                    : 'text-gray-400 hover:text-gray-200 hover:bg-dark-hover/50'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5 text-amber-300" />
+                Security Audit Logs
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -1028,13 +1150,31 @@ export default function App() {
             {authUser && (
               <div className="flex items-center gap-2 px-3 py-1.5 bg-dark-card border border-dark-border/80 rounded-md text-xs">
                 <User className="w-3.5 h-3.5 text-blue-400" />
-                <span className="font-semibold text-gray-200">{authUser.email}</span>
-                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                  authUser.role === 'admin' ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                <div className="flex flex-col text-left leading-tight">
+                  <span className="font-semibold text-gray-200">{authUser.displayName || authUser.email}</span>
+                  <span className="text-[10px] text-gray-400">{authUser.department || 'Garuda AI'}</span>
+                </div>
+                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
+                  authUser.role === 'CEO' ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' :
+                  authUser.role === 'Security Manager' ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30' :
+                  authUser.role === 'HR' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' :
+                  'bg-blue-500/20 text-blue-300 border border-blue-500/30'
                 }`}>
                   {authUser.role || 'ANALYST'}
                 </span>
               </div>
+            )}
+
+            {/* CEO Administrative User Management Trigger */}
+            {(authUser?.role === 'CEO' || authUser?.role === 'admin') && (
+              <button
+                onClick={() => setShowUserMgmtModal(true)}
+                title="Manage Users & Roles"
+                className="flex items-center gap-1.5 text-xs font-semibold py-2 px-3 border border-purple-500/40 bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 rounded-md transition-all cursor-pointer shadow-md"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Users & Roles</span>
+              </button>
             )}
 
             {/* Day / Night Mode Toggle Button */}
@@ -1055,8 +1195,6 @@ export default function App() {
                 </>
               )}
             </button>
-
-
 
             {/* Change Password Button */}
             <button
@@ -1085,7 +1223,48 @@ export default function App() {
         </header>
 
         {/* Console Tab Content Split */}
-        {activeTab === 'jit_pam' ? (
+        {activeTab === 'sandbox' ? (
+          <SandboxDashboard
+            employees={employees}
+            selectedEmp={selectedEmp}
+            setSelectedEmp={setSelectedEmp}
+            criticalThreshold={criticalThreshold}
+            onRunSandboxComplete={() => {
+              // Refresh employee list and timeline
+              if (selectedEmp) {
+                fetchEmployeeDetails(selectedEmp.employee_id);
+              }
+              fetchEmployees();
+            }}
+          />
+        ) : activeTab === 'human_identity' ? (
+          <HumanIdentityDashboard
+            selectedEmp={selectedEmp}
+            onRefreshData={async () => {
+              await fetchEmployees();
+              await fetchAlerts();
+              if (selectedEmp?.employee_id) {
+                await fetchEmployeeDetails(selectedEmp.employee_id);
+              }
+            }}
+            onTriggerLock={(empId) => {
+              setEmployeeLocks(prev => ({
+                ...prev,
+                [empId]: {
+                  status: 'WARNING',
+                  countdown: 30,
+                  lockTime: new Date().toLocaleTimeString(),
+                  token: null
+                }
+              }));
+            }}
+            API_BASE={API_BASE}
+          />
+        ) : activeTab === 'audit_logs' ? (
+          <div className="flex-1 overflow-y-auto p-6">
+            <AuditLogsView currentUserToken={localStorage.getItem('garuda_token')} theme={theme} />
+          </div>
+        ) : activeTab === 'jit_pam' ? (
           <JitPamDashboard 
             selectedEmp={selectedEmp} 
             criticalThreshold={criticalThreshold}
@@ -1130,8 +1309,8 @@ export default function App() {
                       </div>
                     </div>
                     
-                    {/* Trust score badge & AI Investigation trigger */}
-                    <div className="flex items-center gap-4">
+                    {/* Trust score badge & AI Investigation / Escalation trigger */}
+                    <div className="flex items-center gap-3">
                       <button
                         onClick={() => fetchEmployeeInvestigation(selectedEmp.employee_id)}
                         className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md cursor-pointer"
@@ -1139,6 +1318,19 @@ export default function App() {
                         <FileText className="w-4 h-4" />
                         AI Investigation Report
                       </button>
+
+                      {authUser?.role === 'Security Analyst' && (
+                        <button
+                          onClick={() => {
+                            setShowEscalateModal(true);
+                            setEscalateSummary(`Analyst investigation notes for ${selectedEmp.full_name} (${selectedEmp.employee_id}). Current Trust Score: ${selectedEmp.current_score}/100.`);
+                          }}
+                          className="flex items-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md cursor-pointer"
+                        >
+                          <AlertTriangle className="w-4 h-4" />
+                          Escalate to Security Manager
+                        </button>
+                      )}
 
                       <div className="flex flex-col items-center">
                         <div className={`w-14 h-14 rounded-full border-2 flex items-center justify-center font-mono font-bold text-xl ${getScoreColorClass(selectedEmp.current_score)}`}>
@@ -1239,26 +1431,43 @@ export default function App() {
                     <div className="relative border-l border-dark-border/60 ml-3.5 space-y-4">
                       {timeline.map((entry, idx) => {
                         const isAnom = entry.is_anomaly;
+                        const isSbx = entry.type === 'sandbox' || entry.is_sandbox || entry.description?.includes('Sandbox') || entry.description?.includes('Observation');
+                        const verdict = entry.sandbox_verdict || (entry.description?.includes('Blocked') ? 'MALICIOUS' : entry.description?.includes('Observation') ? 'SUSPICIOUS' : 'SAFE');
+
+                        // Determine colors for Sandbox events
+                        let bulletColor = isAnom 
+                          ? entry.severity === 'Critical' ? 'border-fuchsia-500 text-fuchsia-500' : entry.severity === 'High' ? 'border-red-500 text-red-500' : 'border-amber-500 text-amber-500'
+                          : 'border-dark-border text-gray-400';
+                        
+                        let cardColor = isAnom 
+                          ? entry.severity === 'Critical' ? 'bg-fuchsia-500/5 border-fuchsia-500/20' : entry.severity === 'High' ? 'bg-red-500/5 border-red-500/20' : 'bg-amber-500/5 border-amber-500/20'
+                          : 'bg-dark-card/30 border-dark-border/20 hover:border-dark-border/40';
+
+                        if (isSbx) {
+                          if (verdict === 'SAFE') {
+                            bulletColor = 'border-emerald-500 text-emerald-400';
+                            cardColor = 'bg-emerald-500/10 border-emerald-500/30';
+                          } else if (verdict === 'SUSPICIOUS') {
+                            bulletColor = 'border-orange-500 text-orange-400';
+                            cardColor = 'bg-orange-500/10 border-orange-500/30';
+                          } else {
+                            bulletColor = 'border-red-500 text-red-500';
+                            cardColor = 'bg-red-500/10 border-red-500/30';
+                          }
+                        }
+
                         return (
                           <div key={idx} className="relative pl-6">
                             
                             {/* Chronological bullet icon */}
-                            <div className={`absolute -left-[13px] top-1 p-1 rounded-full border bg-dark-card flex items-center justify-center ${
-                              isAnom 
-                                ? entry.severity === 'Critical' ? 'border-fuchsia-500 text-fuchsia-500' : entry.severity === 'High' ? 'border-red-500 text-red-500' : 'border-amber-500 text-amber-500'
-                                : 'border-dark-border text-gray-400'
-                            }`}>
+                            <div className={`absolute -left-[13px] top-1 p-1 rounded-full border bg-dark-card flex items-center justify-center ${bulletColor}`}>
                               {getTimelineIcon(entry.type)}
                             </div>
 
                             {/* Log item details */}
-                            <div className={`p-3 rounded-lg border text-sm transition-all ${
-                              isAnom 
-                                ? entry.severity === 'Critical' ? 'bg-fuchsia-500/5 border-fuchsia-500/20' : entry.severity === 'High' ? 'bg-red-500/5 border-red-500/20' : 'bg-amber-500/5 border-amber-500/20'
-                                : 'bg-dark-card/30 border-dark-border/20 hover:border-dark-border/40'
-                            }`}>
+                            <div className={`p-3 rounded-lg border text-sm transition-all ${cardColor}`}>
                               <div className="flex justify-between items-start gap-3">
-                                <span className={`font-semibold ${isAnom ? 'text-white' : 'text-gray-300'}`}>
+                                <span className={`font-semibold ${isAnom || isSbx ? 'text-white' : 'text-gray-300'}`}>
                                   {entry.description}
                                 </span>
                                 <div className="flex items-center gap-2">
@@ -1269,7 +1478,20 @@ export default function App() {
                                 </div>
                               </div>
                               
-                              {isAnom && (
+                              {/* Sandbox Badge or Anomaly Alert Badge */}
+                              {isSbx ? (
+                                <div className="mt-2 flex items-center gap-2">
+                                  <span className={`text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded border ${
+                                    verdict === 'SAFE'
+                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                      : verdict === 'SUSPICIOUS'
+                                        ? 'bg-orange-500/20 text-orange-300 border-orange-500/40'
+                                        : 'bg-red-500/20 text-red-400 border-red-500/40'
+                                  }`}>
+                                    {verdict === 'SAFE' ? 'Green = Safe (Sandbox Passed)' : verdict === 'SUSPICIOUS' ? 'Orange = Suspicious (Under Observation)' : 'Red = Blocked (Sandbox Blocked Action)'}
+                                  </span>
+                                </div>
+                              ) : isAnom ? (
                                 <div className="mt-2 flex items-center gap-2">
                                   <span className={`text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
                                     entry.severity === 'Critical' ? 'bg-fuchsia-500/10 text-fuchsia-400' : entry.severity === 'High' ? 'bg-red-500/10 text-red-400' : 'bg-amber-500/10 text-amber-400'
@@ -1277,7 +1499,7 @@ export default function App() {
                                     {entry.severity} Alert
                                   </span>
                                 </div>
-                              )}
+                              ) : null}
                             </div>
 
                           </div>
@@ -1348,8 +1570,8 @@ export default function App() {
               <div className="h-[300px] flex flex-col bg-dark-bg/60">
                 <div className="p-3 border-b border-dark-border/60 bg-dark-card/80 flex items-center justify-between">
                   <span className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                    <Terminal className="w-3.5 h-3.5 text-blue-500" />
-                    AI Security Command Chat
+                    <img src="/garuda-logo.png" alt="Garuda AI" className="w-4 h-4 object-contain shrink-0" />
+                    Garuda AI Security Command Chat
                   </span>
                 </div>
 
@@ -1497,6 +1719,125 @@ export default function App() {
                     className="flex-1 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
                   >
                     {passLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : 'Update Password'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CEO Administrative User & Role Management Modal */}
+      <RbacUserManagementModal
+        isOpen={showUserMgmtModal}
+        onClose={() => setShowUserMgmtModal(false)}
+        currentUserToken={localStorage.getItem('garuda_token')}
+        theme={theme}
+      />
+
+      {/* Analyst Investigation Escalation Modal */}
+      {showEscalateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg bg-slate-900 border border-slate-700 rounded-2xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Escalate Investigation Report</h3>
+                <p className="text-xs text-gray-400">Security Analyst Escalation Workflow to Security Manager</p>
+              </div>
+            </div>
+
+            {escalateMsg ? (
+              <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs rounded-xl flex items-center gap-2">
+                <CheckCircle2 className="w-5 h-5 shrink-0" />
+                <span>{escalateMsg}</span>
+              </div>
+            ) : (
+              <form onSubmit={async (e) => {
+                e.preventDefault();
+                setEscalateLoading(true);
+                try {
+                  const res = await fetch(`${API_BASE}/rbac/escalate-investigation`, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'Authorization': `Bearer ${localStorage.getItem('garuda_token') || ''}`
+                    },
+                    body: JSON.stringify({
+                      employee_id: selectedEmp?.employee_id,
+                      title: `Analyst Escalation for ${selectedEmp?.full_name} (${selectedEmp?.employee_id})`,
+                      summary: escalateSummary,
+                      threat_level: escalateThreatLevel
+                    })
+                  });
+                  const data = await res.json();
+                  if (res.ok && data.success) {
+                    setEscalateMsg(`Investigation report escalated to Security Manager (Report ID: ${data.report?.report_id})`);
+                    setTimeout(() => {
+                      setShowEscalateModal(false);
+                      setEscalateMsg('');
+                      setEscalateSummary('');
+                    }, 2000);
+                  } else {
+                    alert(data.message || data.error || 'Failed to escalate report.');
+                  }
+                } catch (err) {
+                  alert('Backend server connection error.');
+                } finally {
+                  setEscalateLoading(false);
+                }
+              }} className="space-y-4">
+                <div>
+                  <label className="text-xs font-semibold text-gray-300">Target Employee</label>
+                  <input
+                    type="text"
+                    disabled
+                    value={`${selectedEmp?.full_name || ''} (${selectedEmp?.employee_id || ''})`}
+                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-gray-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-gray-300">Threat Severity</label>
+                  <select
+                    value={escalateThreatLevel}
+                    onChange={(e) => setEscalateThreatLevel(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-amber-300 font-semibold outline-none"
+                  >
+                    <option value="Critical">Critical Severity</option>
+                    <option value="High">High Severity</option>
+                    <option value="Medium">Medium Severity</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-gray-300">Investigation Notes & Evidence Summary *</label>
+                  <textarea
+                    required
+                    rows={4}
+                    placeholder="Document anomalous telemetry, file exfiltration patterns, or suspicious logon events..."
+                    value={escalateSummary}
+                    onChange={(e) => setEscalateSummary(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-gray-200 outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowEscalateModal(false)}
+                    className="px-4 py-2 bg-slate-800 text-gray-300 text-xs rounded-lg cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={escalateLoading}
+                    className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-lg cursor-pointer flex items-center gap-1.5"
+                  >
+                    {escalateLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : 'Escalate to Security Manager'}
                   </button>
                 </div>
               </form>

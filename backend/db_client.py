@@ -143,6 +143,11 @@ class MockCollection:
                 
                 super().sort(key=get_sort_val, reverse=rev)
                 return self
+
+            def limit(self, count):
+                if count is None or count <= 0:
+                    return self
+                return MockCursor(self[:count])
         
         return MockCursor(matches)
 

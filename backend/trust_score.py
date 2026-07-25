@@ -3,18 +3,28 @@ import sys
 from datetime import datetime, timedelta
 from pymongo import MongoClient
 
-# Configuration Dictionary for Risk Deductions
+# Configurable Severity Weights (Never hardcoded throughout project)
+SEVERITY_WEIGHTS = {
+    "Low": 5.0,
+    "Medium": 10.0,
+    "High": 20.0,
+    "Critical": 30.0
+}
+
+# Configuration Dictionary for Risk Deductions using Severity Weights
 DEDUCTION_CONFIG = {
-    "after_hours_login": 5.0,
-    "unknown_device_login": 10.0,
-    "usb_connect": 15.0,
-    "unauthorized_privilege_escalation": 25.0,
-    "confidential_file_access": 10.0,
-    "restricted_file_access": 15.0,
-    "large_file_transfer": 15.0,        # > 100MB
-    "massive_data_transfer": 25.0,     # > 1000MB (USB / Email)
-    "external_email_attachment": 10.0,
-    "unusual_domain_visit": 10.0        # cloud exfiltration, personal email
+    "after_hours_login": SEVERITY_WEIGHTS["Low"],             # 5.0
+    "unknown_device_login": SEVERITY_WEIGHTS["Medium"],       # 10.0
+    "usb_connect": SEVERITY_WEIGHTS["Medium"],                # 10.0
+    "unauthorized_privilege_escalation": SEVERITY_WEIGHTS["High"], # 20.0
+    "confidential_file_access": SEVERITY_WEIGHTS["Medium"],   # 10.0
+    "restricted_file_access": SEVERITY_WEIGHTS["Medium"],     # 10.0
+    "large_file_transfer": SEVERITY_WEIGHTS["Medium"],        # 10.0
+    "massive_data_transfer": SEVERITY_WEIGHTS["High"],        # 20.0
+    "external_email_attachment": SEVERITY_WEIGHTS["Medium"],  # 10.0
+    "unusual_domain_visit": SEVERITY_WEIGHTS["Medium"],       # 10.0
+    "identity_suspicious_behaviour": SEVERITY_WEIGHTS["Medium"], # 10.0
+    "identity_automation_detected": SEVERITY_WEIGHTS["Critical"] # 30.0
 }
 
 RECOVERY_RATE_PER_DAY = 0.5 # Max slow recovery per day of clean behavior
@@ -85,6 +95,24 @@ def evaluate_event_deduction(event):
         if approved_by == "SYSTEM_AUTO" or not details.get("approved", True):
             deductions.append(("unauthorized_privilege_escalation", DEDUCTION_CONFIG["unauthorized_privilege_escalation"]))
 
+    elif etype == "automation_detected":
+        deductions.append(("identity_automation_detected", DEDUCTION_CONFIG["identity_automation_detected"]))
+
+    elif etype in ["trust_reduced", "behaviour_changed"]:
+        deductions.append(("identity_suspicious_behaviour", DEDUCTION_CONFIG["identity_suspicious_behaviour"]))
+
+    elif etype == "sandbox":
+        verdict = details.get("sandbox_verdict", "")
+        if verdict == "SUSPICIOUS":
+            deductions.append(("sandbox_suspicious", SEVERITY_WEIGHTS["Medium"]))
+        elif verdict == "MALICIOUS":
+            deductions.append(("sandbox_malicious", SEVERITY_WEIGHTS["Critical"]))
+
+    # Generic fallback using severity weight if provided in event details
+    if not deductions and details.get("severity") in SEVERITY_WEIGHTS:
+        sev = details.get("severity")
+        deductions.append((f"event_{sev.lower()}_severity", SEVERITY_WEIGHTS[sev]))
+
     return deductions
 
 def recalculate_score(db, employee_id):
@@ -108,6 +136,7 @@ def recalculate_score(db, employee_id):
                 pass
         return datetime(2026, 4, 13, 0, 0, 0)
 
+    initial_score = 100.0
     score = 100.0
     total_accumulated_deductions = 0.0
     history = []
@@ -135,7 +164,7 @@ def recalculate_score(db, employee_id):
         if deductions:
             event_deduction = sum(d[1] for d in deductions)
             total_accumulated_deductions += event_deduction
-            score = max(0.0, score - event_deduction)
+            score = max(0.0, min(100.0, score - event_deduction))
             reasons = ", ".join([f"{d[0]} (-{d[1]})" for d in deductions])
             
             history.append({
@@ -145,13 +174,12 @@ def recalculate_score(db, employee_id):
                 "reason": reasons
             })
         
-        # 2. Apply capped recovery (never exceeding baseline minus non-remediated severe deductions)
-        max_allowed_score = max(0.0, 100.0 - (total_accumulated_deductions * 0.75))
+        # 2. Apply capped recovery (never exceeding 100 minus active non-remediated baseline)
         if event_date > last_date:
             days_diff = (event_date - last_date).days
-            if days_diff > 1 and score < max_allowed_score:
+            if days_diff > 1 and score < 100.0:
                 clean_days = min(5, days_diff - 1)
-                score = min(max_allowed_score, score + (clean_days * RECOVERY_RATE_PER_DAY))
+                score = min(100.0, score + (clean_days * RECOVERY_RATE_PER_DAY))
                 history.append({
                     "employee_id": employee_id,
                     "timestamp": datetime.combine(event_date - timedelta(days=1), datetime.min.time()),
@@ -160,17 +188,21 @@ def recalculate_score(db, employee_id):
                 })
 
         last_date = event_date
-            
-    # Final cap check against total deductions
-    final_score_cap = max(0.0, 100.0 - total_accumulated_deductions)
-    score = min(score, final_score_cap)
+
+    # Final score clamping safeguard (0 to 100)
+    final_score = round(max(0.0, min(100.0, score)), 2)
+
+    # Dev mode logging
+    DEV_MODE = os.environ.get("DEV_MODE", "true").lower() == "true"
+    if DEV_MODE:
+        print(f"[DEBUG_LOG] Trust Score Engine -> Employee: {employee_id} | Initial: {initial_score} | Final Stored Value: {final_score} | Total Events Evaluated: {len(events)}")
 
     # Save score & reasons to employee document
     reasons_list = get_trust_score_reasons(db, employee_id)
     db.employees.update_one(
         {"employee_id": employee_id},
         {"$set": {
-            "current_score": round(score, 2),
+            "current_score": final_score,
             "score_reasons": reasons_list
         }}
     )
@@ -179,7 +211,7 @@ def recalculate_score(db, employee_id):
     db.trust_scores.delete_many({"employee_id": employee_id})
     db.trust_scores.insert_many(history)
     
-    return round(score, 2)
+    return final_score
 
 def get_trust_score_reasons(db, employee_id):
     """

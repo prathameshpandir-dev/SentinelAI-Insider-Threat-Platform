@@ -44,14 +44,26 @@ const fetchJitApi = async (endpoint, options = {}) => {
   const primaryUrl = `${API_BASE}${cleanEndpoint}`;
   const relativeUrl = `/api${cleanEndpoint}`;
 
+  const token = localStorage.getItem('garuda_token') || localStorage.getItem('token') || 'garuda-admin-demo-token';
+  const customHeaders = options.headers || {};
+  const reqOptions = {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+      'X-Access-Token': token,
+      ...customHeaders
+    }
+  };
+
   let res;
   let networkErr;
 
   try {
-    res = await fetch(primaryUrl, options);
+    res = await fetch(primaryUrl, reqOptions);
   } catch (e1) {
     try {
-      res = await fetch(relativeUrl, options);
+      res = await fetch(relativeUrl, reqOptions);
     } catch (e2) {
       networkErr = e1.message || e2.message || 'Connection refused';
       throw new Error(`[Network Connection Error] Unable to connect to backend server at ${primaryUrl} or ${relativeUrl} (${networkErr}). Please verify Flask server (app.py) is running on port 5000.`);
@@ -149,10 +161,11 @@ export default function JitPamDashboard({
   const fetchJitData = async () => {
     setLoadingDb(true);
     try {
+      const empParam = selectedEmp?.employee_id ? `?employee_id=${encodeURIComponent(selectedEmp.employee_id)}` : '';
       const [tokData, logData, statData] = await Promise.all([
-        fetchJitApi('/jit/tokens'),
-        fetchJitApi('/jit/audit-logs'),
-        fetchJitApi('/jit/dashboard/stats')
+        fetchJitApi(`/jit/tokens${empParam}`),
+        fetchJitApi(`/jit/audit-logs${empParam}`),
+        fetchJitApi(`/jit/dashboard/stats${empParam}`)
       ]);
 
       if (tokData.success) setDbTokens(tokData.tokens || []);
@@ -169,7 +182,7 @@ export default function JitPamDashboard({
     fetchJitData();
     const interval = setInterval(fetchJitData, 15000);
     return () => clearInterval(interval);
-  }, []);
+  }, [selectedEmp?.employee_id]);
 
   // Update selected permissions when Access Type toggles
   useEffect(() => {
@@ -249,6 +262,12 @@ export default function JitPamDashboard({
       return;
     }
 
+    // Frontend validation: ensure mutual exclusivity
+    if (issueAccessType !== 'Limited Access' && issueAccessType !== 'Full Access') {
+      setIssueError("Invalid permission configuration: An employee cannot have Limited and Full Access simultaneously.");
+      return;
+    }
+
     setIssuing(true);
     setIssueError('');
 
@@ -260,6 +279,7 @@ export default function JitPamDashboard({
         admin_id: 'GAR-0001',
         admin_name: 'Lead Security Administrator',
         access_type: issueAccessType,
+        accessLevel: issueAccessType === 'Full Access' ? 'FULL' : 'LIMITED',
         granted_permissions: issueAccessType === 'Full Access' ? ALL_PERMISSIONS : selectedPermissions,
         preset_duration: selectedDurationPreset,
         custom_duration: selectedDurationPreset === 'Custom Duration' ? {
@@ -270,11 +290,15 @@ export default function JitPamDashboard({
         } : null
       };
 
+      console.log("[DEBUG_JIT_FRONTEND] Issuing Token Payload ->", payload);
+
       const data = await fetchJitApi('/jit/tokens/issue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
+
+      console.log("[DEBUG_JIT_FRONTEND] Token Issue Response ->", data);
 
       if (data.success) {
         setNewlyIssuedToken({
@@ -282,7 +306,10 @@ export default function JitPamDashboard({
           secure_token: data.secure_token
         });
         if (onGenerateToken) {
-          onGenerateToken(selectedEmp.employee_id);
+          onGenerateToken(selectedEmp.employee_id, {
+            ...data.token,
+            secure_token: data.secure_token
+          });
         }
         fetchJitData();
       } else {
@@ -345,6 +372,32 @@ export default function JitPamDashboard({
     } finally {
       setActionLoading(false);
     }
+  };
+
+  const getDurationDisplay = (t) => {
+    if (t.duration != null) return `${t.duration} Minutes`;
+    if (t.duration_minutes != null) return `${t.duration_minutes} Minutes`;
+    if (t.expires_at && t.issued_at) {
+      const mins = Math.round((new Date(t.expires_at) - new Date(t.issued_at)) / 60000);
+      return `${mins} Minutes`;
+    }
+    return 'N/A';
+  };
+
+  const getRemainingTimeDisplay = (t) => {
+    if (t.status !== 'Active' || !t.expires_at) return '0m';
+    const now = new Date();
+    const exp = new Date(t.expires_at);
+    const diffMs = exp - now;
+    if (diffMs <= 0) return '0m';
+    const mins = Math.floor(diffMs / 60000);
+    const secs = Math.floor((diffMs % 60000) / 1000);
+    if (mins >= 60) {
+      const hrs = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      return `${hrs}h ${remMins}m`;
+    }
+    return `${mins}m ${secs}s`;
   };
 
   // Filtered lists for Admin Table & Audit Logs
@@ -470,7 +523,10 @@ export default function JitPamDashboard({
           Issue JIT Token
         </button>
         <button
-          onClick={() => setActiveSubTab('tokens')}
+          onClick={() => {
+            setActiveSubTab('tokens');
+            setStatusFilter('Active');
+          }}
           className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all border-b-2 cursor-pointer ${
             activeSubTab === 'tokens'
               ? 'border-blue-500 text-blue-400 bg-blue-500/10'
@@ -494,10 +550,10 @@ export default function JitPamDashboard({
       </div>
 
       {/* METRICS METRIC CARDS */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
         <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
           <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
-            <span>Total Issued</span>
+            <span>Total Tokens</span>
             <Database className="w-4 h-4 text-blue-400" />
           </div>
           <div className="text-2xl font-bold text-white">{stats.total_tokens || 0}</div>
@@ -531,13 +587,22 @@ export default function JitPamDashboard({
           <span className="text-[10px] text-rose-500/80">Admin Revocations</span>
         </div>
 
-        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30 col-span-2 md:col-span-1">
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
           <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
             <span>Avg Duration</span>
             <Zap className="w-4 h-4 text-purple-400" />
           </div>
           <div className="text-2xl font-bold text-purple-400">{stats.average_session_duration_minutes || 0}m</div>
           <span className="text-[10px] text-purple-500/80">Per JIT Grant</span>
+        </div>
+
+        <div className="glass p-4 rounded-xl border border-dark-border bg-dark-card/30">
+          <div className="flex items-center justify-between text-xs text-gray-400 mb-1">
+            <span>Avg Remaining</span>
+            <Clock className="w-4 h-4 text-cyan-400" />
+          </div>
+          <div className="text-2xl font-bold text-cyan-400">{stats.average_remaining_time_minutes || 0}m</div>
+          <span className="text-[10px] text-cyan-500/80">Active Sessions</span>
         </div>
       </div>
 
@@ -691,28 +756,45 @@ export default function JitPamDashboard({
 
             {/* Permission Scope Breakdown Visualizer */}
             <div className="glass p-6 rounded-xl border border-dark-border bg-dark-card/30 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-dark-border/40 pb-3">
                 <div className="flex items-center gap-2">
                   <BarChart3 className="w-5 h-5 text-blue-400" />
                   <h2 className="text-base font-bold text-white">Active Permission Scope Distribution</h2>
                 </div>
-                <span className="text-xs text-gray-400">Total 16 Scope Modules</span>
+                <div className="flex items-center gap-2">
+                  {selectedEmp && (
+                    <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                      (selectedEmp.current_score ?? 100) >= criticalThreshold
+                        ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                        : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                    }`}>
+                      {(selectedEmp.current_score ?? 100) >= criticalThreshold
+                        ? '🟢 STANDARD ACCESS ACTIVE (ABOVE THRESHOLD)'
+                        : '🔴 JIT CONTAINMENT ENFORCED (BELOW THRESHOLD)'
+                      }
+                    </span>
+                  )}
+                  <span className="text-xs text-gray-400">Total 16 Scope Modules</span>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {ALL_PERMISSIONS.map((perm) => {
-                  const count = stats.permission_distribution?.[perm] || 0;
+                  const count = stats.permission_distribution?.[perm] ?? 0;
+                  const pct = count > 0 ? 100 : 0;
                   return (
-                    <div key={perm} className="p-3 bg-dark-hover/40 border border-dark-border/40 rounded-lg flex flex-col justify-between">
+                    <div key={perm} className={`p-3 border rounded-lg flex flex-col justify-between transition-all ${
+                      count > 0 ? 'bg-blue-500/10 border-blue-500/30' : 'bg-dark-hover/40 border-dark-border/40 opacity-60'
+                    }`}>
                       <span className="text-xs font-medium text-gray-300 truncate" title={perm}>{perm}</span>
                       <div className="flex items-center justify-between mt-2">
                         <div className="h-1.5 flex-1 bg-dark-border rounded-full overflow-hidden mr-2">
                           <div 
-                            className="h-full bg-blue-500 rounded-full" 
-                            style={{ width: `${Math.min(100, count * 20)}%` }}
+                            className={`h-full rounded-full transition-all duration-500 ${count > 0 ? 'bg-blue-500' : 'bg-transparent'}`} 
+                            style={{ width: `${pct}%` }}
                           />
                         </div>
-                        <span className="text-[10px] font-mono font-bold text-blue-400">{count}</span>
+                        <span className={`text-[10px] font-mono font-bold ${count > 0 ? 'text-blue-400' : 'text-gray-500'}`}>{count}</span>
                       </div>
                     </div>
                   );
@@ -752,45 +834,69 @@ export default function JitPamDashboard({
               </span>
             </div>
 
-            {/* Access Level Selector */}
-            <div className="space-y-3">
-              <label className="text-xs font-bold text-gray-200 uppercase tracking-wider block">1. Select Access Level Scope</label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div 
-                  onClick={() => setIssueAccessType('Full Access')}
-                  className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                    issueAccessType === 'Full Access' 
+            {/* Access Level Selector with Radio Buttons */}
+            <div className="space-y-3 p-4 bg-dark-hover/30 rounded-xl border border-dark-border/60">
+              <label className="text-xs font-bold text-gray-200 uppercase tracking-wider block">Access Level</label>
+              <div className="space-y-3">
+                <label 
+                  className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-all ${
+                    issueAccessType === 'Limited Access' 
                       ? 'bg-blue-500/10 border-blue-500/60 text-white ring-1 ring-blue-500/40' 
                       : 'bg-dark-hover/40 border-dark-border/50 text-gray-400 hover:bg-dark-hover'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                      Option 1: Full Access
-                    </span>
-                    {issueAccessType === 'Full Access' && <CheckCircle2 className="w-4 h-4 text-blue-400" />}
+                  <input
+                    type="radio"
+                    name="accessLevelRadio"
+                    id="accessLevelLimited"
+                    value="Limited Access"
+                    checked={issueAccessType === 'Limited Access'}
+                    onChange={() => setIssueAccessType('Limited Access')}
+                    className="mt-1 w-4 h-4 text-blue-500 focus:ring-blue-500 bg-dark-card border-gray-600 cursor-pointer"
+                  />
+                  <div className="flex-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold text-white flex items-center gap-2">
+                        <Sliders className="w-4 h-4 text-blue-400" />
+                        Limited Access
+                      </span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30">
+                        🟦 LIMITED ACCESS
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">Grants only selected limited permission set for the module.</p>
                   </div>
-                  <p className="text-xs text-gray-400">Grants complete unrestricted access across all 16 platform modules.</p>
-                </div>
+                </label>
 
-                <div 
-                  onClick={() => setIssueAccessType('Limited Access')}
-                  className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                    issueAccessType === 'Limited Access' 
-                      ? 'bg-purple-500/10 border-purple-500/60 text-white ring-1 ring-purple-500/40' 
+                <label 
+                  className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-all ${
+                    issueAccessType === 'Full Access' 
+                      ? 'bg-rose-500/10 border-rose-500/60 text-white ring-1 ring-rose-500/40' 
                       : 'bg-dark-hover/40 border-dark-border/50 text-gray-400 hover:bg-dark-hover'
                   }`}
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold flex items-center gap-2">
-                      <Sliders className="w-4 h-4 text-purple-400" />
-                      Option 2: Limited Access
-                    </span>
-                    {issueAccessType === 'Limited Access' && <CheckCircle2 className="w-4 h-4 text-purple-400" />}
+                  <input
+                    type="radio"
+                    name="accessLevelRadio"
+                    id="accessLevelFull"
+                    value="Full Access"
+                    checked={issueAccessType === 'Full Access'}
+                    onChange={() => setIssueAccessType('Full Access')}
+                    className="mt-1 w-4 h-4 text-rose-500 focus:ring-rose-500 bg-dark-card border-gray-600 cursor-pointer"
+                  />
+                  <div className="flex-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold text-white flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-rose-400" />
+                        Full Access
+                      </span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                        🟥 FULL ACCESS
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">Grants complete unrestricted permission set for the module.</p>
                   </div>
-                  <p className="text-xs text-gray-400">Select granular individual permissions allowed by this JIT token.</p>
-                </div>
+                </label>
               </div>
             </div>
 
@@ -1025,9 +1131,11 @@ export default function JitPamDashboard({
                 <tr>
                   <th className="p-3">Token ID</th>
                   <th className="p-3">Employee</th>
-                  <th className="p-3">Scope / Permissions</th>
+                  <th className="p-3">Permission Scope</th>
+                  <th className="p-3">Duration</th>
                   <th className="p-3">Issued At</th>
                   <th className="p-3">Expires At</th>
+                  <th className="p-3">Remaining Time</th>
                   <th className="p-3">Status</th>
                   <th className="p-3 text-right">Actions</th>
                 </tr>
@@ -1041,16 +1149,20 @@ export default function JitPamDashboard({
                       <div className="text-[10px] text-gray-500">{t.employee_id} &middot; {t.department}</div>
                     </td>
                     <td className="p-3">
-                      <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
-                        t.access_type === 'Full Access' 
-                          ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30' 
-                          : 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
-                      }`}>
-                        {t.access_type} ({t.granted_permissions?.length || 0})
-                      </span>
+                      {(t.accessLevel === 'FULL' || t.access_type === 'Full Access') ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                          🟥 FULL ACCESS ({t.granted_permissions?.length || 0})
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30">
+                          🟦 LIMITED ACCESS ({t.granted_permissions?.length || 0})
+                        </span>
+                      )}
                     </td>
+                    <td className="p-3 font-semibold text-gray-300">{getDurationDisplay(t)}</td>
                     <td className="p-3 text-gray-400">{new Date(t.issued_at).toLocaleTimeString()}</td>
                     <td className="p-3 text-gray-400">{new Date(t.expires_at).toLocaleTimeString()}</td>
+                    <td className="p-3 font-mono font-bold text-cyan-400">{getRemainingTimeDisplay(t)}</td>
                     <td className="p-3">
                       <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
                         t.status === 'Active' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' :
@@ -1087,7 +1199,7 @@ export default function JitPamDashboard({
                   </tr>
                 )) : (
                   <tr>
-                    <td colSpan="7" className="p-8 text-center text-gray-500">
+                    <td colSpan="9" className="p-8 text-center text-gray-500">
                       No JIT tokens found matching the filter criteria.
                     </td>
                   </tr>
@@ -1301,8 +1413,16 @@ export default function JitPamDashboard({
                 <span>{selectedTokenDetails.admin_name} ({selectedTokenDetails.admin_id})</span>
               </div>
               <div className="flex justify-between py-1 border-b border-dark-border/40">
-                <span className="text-gray-500">Access Scope:</span>
-                <span>{selectedTokenDetails.access_type}</span>
+                <span className="text-gray-500">Access Level:</span>
+                {(selectedTokenDetails.accessLevel === 'FULL' || selectedTokenDetails.access_type === 'Full Access') ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                    🟥 FULL ACCESS
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/20 text-blue-300 border border-blue-500/30">
+                    🟦 LIMITED ACCESS
+                  </span>
+                )}
               </div>
               <div className="flex justify-between py-1 border-b border-dark-border/40">
                 <span className="text-gray-500">Status:</span>

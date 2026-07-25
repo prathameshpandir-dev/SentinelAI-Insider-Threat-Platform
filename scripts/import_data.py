@@ -299,6 +299,18 @@ def main():
     alert_count = import_ground_truth(reset)
     print(f"Loaded {alert_count} ground-truth security alerts.")
 
+    # Import Human-Machine Identity Telemetry Dataset
+    try:
+        from scripts.import_identity_dataset import import_identity_telemetry
+    except ImportError:
+        try:
+            from import_identity_dataset import import_identity_telemetry
+        except ImportError:
+            import_identity_telemetry = None
+    if import_identity_telemetry:
+        id_count = import_identity_telemetry()
+        print(f"Loaded {id_count} identity telemetry records from human_machine_identity_telemetry.csv.")
+
     # Recalculate Behavior Trust Scores for all users using active event log deductions
     print("\nRecalculating Behavior Trust Scores for all employees...")
     try:

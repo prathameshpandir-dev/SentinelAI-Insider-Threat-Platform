@@ -94,7 +94,20 @@ def format_event_description(etype, details, is_anomaly):
         if st == "revoked" or is_anomaly:
             return f"JIT PAM {act}: {res} ({reason or 'Emergency Kill-Switch Triggered'})"
         return f"JIT PAM {act}: {res} ({st.upper()})"
-        
+
+    elif etype == "sandbox":
+        verdict = details.get("sandbox_verdict", "SAFE")
+        cmd = details.get("command", "")
+        if verdict == "MALICIOUS":
+            return details.get("custom_description") or f"Sandbox Blocked Malicious Action: {cmd}"
+        elif verdict == "SUSPICIOUS":
+            return details.get("custom_description") or f"Under Observation: {cmd}"
+        else:
+            return details.get("custom_description") or f"Sandbox Verification Passed: {cmd}"
+
+    elif etype in ["identity_verified", "behaviour_changed", "automation_detected", "trust_reduced", "identity"]:
+        return details.get("custom_description") or f"Identity Event: {etype.replace('_', ' ').title()}"
+
     return f"Security activity: {etype.capitalize()}"
 
 def parse_ts(ts):
@@ -129,7 +142,10 @@ def get_employee_timeline(db, employee_id):
         
         # Check if event is anomalous
         deductions = evaluate_event_deduction(event)
-        is_anomaly = len(deductions) > 0 or details.get("severity") in ["High", "Critical"]
+        is_sandbox = etype == "sandbox"
+        sandbox_verdict = details.get("sandbox_verdict")
+        
+        is_anomaly = len(deductions) > 0 or details.get("severity") in ["High", "Critical"] or (is_sandbox and sandbox_verdict in ["SUSPICIOUS", "MALICIOUS"])
         desc = format_event_description(etype, details, is_anomaly)
         ts_str = ts.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -154,10 +170,12 @@ def get_employee_timeline(db, employee_id):
             "event_id": event.get("event_id", f"EVT-{len(timeline)}"),
             "timestamp": ts_str,
             "type": etype,
-            "source_dataset": event.get("source_dataset", f"{etype}.csv"),
+            "source_dataset": event.get("source_dataset", f"{etype}.csv" if not is_sandbox else "sandbox_engine"),
             "description": desc,
             "severity": details.get("severity") or get_event_severity(deductions),
             "is_anomaly": is_anomaly,
+            "is_sandbox": is_sandbox,
+            "sandbox_verdict": sandbox_verdict,
             "collapsed": False,
             "count": 1
         })

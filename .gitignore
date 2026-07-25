@@ -9,7 +9,7 @@ venv/
 ENV/
 env/
 
-# Environment Variables
+# Environment Variables & Secrets
 .env
 .env.local
 .env.development
@@ -18,9 +18,24 @@ env/
 .env.*
 !.env.example
 
-# Local Mock Database (Mock JSON files)
+# Datasets: Ignore heavy raw datasets (>100MB / 14GB files)
+# Small processed CSVs in dataset/*.csv ARE kept and uploaded
+dataset/kaggle_raw/
+
+# ML Trained Models & Serialized Binary Objects
+*.joblib
+*.pkl
+*.h5
+*.onnx
+*.pt
+*.pth
+
+# Local Mock Database & Dynamic Databases
 backend/mock_db/
 backend/mock_db/*.json
+*.db
+*.sqlite
+*.sqlite3
 
 # Node & Frontend dependencies/builds
 node_modules/
@@ -35,6 +50,7 @@ vite.config.ts.timestamp-*
 
 # Logs & Diagnostics
 *.log
+backend/logs/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

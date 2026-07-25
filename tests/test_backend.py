@@ -8,7 +8,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend.db_client import get_db
 from backend.trust_score import evaluate_event_deduction, recalculate_score
-from backend.app import app
+from backend.app import app, limiter
 
 class TestGarudaAIBackend(unittest.TestCase):
     
@@ -16,6 +16,8 @@ class TestGarudaAIBackend(unittest.TestCase):
     def setUpClass(cls):
         # Configure app in testing mode
         app.config["TESTING"] = True
+        app.config["RATELIMIT_ENABLED"] = False
+        limiter.enabled = False
         cls.client = app.test_client()
         cls.db = get_db()
 
@@ -125,6 +127,39 @@ class TestGarudaAIBackend(unittest.TestCase):
 
         # 3. Clean up simulator logs
         self.client.post("/api/reset")
+
+    def test_08_garuda_ai_chatbot_behavior(self):
+        """Verify greeting behavior and domain restrictions of Garuda AI chatbot."""
+        # 1. Test Greetings
+        greetings = ["Hi", "Hello", "Hey", "Good Morning", "Greetings"]
+        for g in greetings:
+            res = self.client.post("/api/chat", json={"message": g})
+            self.assertEqual(res.status_code, 200)
+            data = res.get_json()
+            self.assertEqual(data["response"], "Hi! I'm Garuda AI, your AI-powered cybersecurity and FinTech assistant. How can I help you today?")
+
+        # 2. Test Out-of-domain queries (Rejected)
+        rejected_queries = ["Recommend a good movie", "Who won the cricket match?", "What is a pizza recipe?", "Tell me about ancient history"]
+        expected_reject = (
+            "I'm Garuda AI, a specialized cybersecurity and FinTech assistant. "
+            "I can only assist with FinTech, cybersecurity, insider threat detection, "
+            "employee investigations, and features available within the Garuda AI platform. "
+            "Please ask a relevant question."
+        )
+        for q in rejected_queries:
+            res = self.client.post("/api/chat", json={"message": q})
+            self.assertEqual(res.status_code, 200)
+            data = res.get_json()
+            self.assertEqual(data["response"], expected_reject)
+
+        # 3. Test Domain queries (Answered)
+        domain_queries = ["What is Trust Score?", "Explain Sandbox Verification", "How does JIT Access Token work?"]
+        for q in domain_queries:
+            res = self.client.post("/api/chat", json={"message": q})
+            self.assertEqual(res.status_code, 200)
+            data = res.get_json()
+            self.assertIn("response", data)
+            self.assertNotEqual(data["response"], expected_reject)
 
 if __name__ == "__main__":
     unittest.main()

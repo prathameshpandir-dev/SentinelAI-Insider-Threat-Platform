@@ -86,8 +86,19 @@ def require_jit_permission(required_permission: str):
             # Check if required_permission is present in token's granted_permissions
             granted = token_doc.get("granted_permissions", [])
             access_type = token_doc.get("access_type", "")
+            access_level = token_doc.get("accessLevel", "FULL" if access_type == "Full Access" else "LIMITED")
 
-            if access_type != "Full Access" and required_permission not in granted:
+            if access_level == "FULL" or access_type == "Full Access":
+                is_full = True
+            elif access_level == "LIMITED" or access_type == "Limited Access":
+                is_full = False
+            else:
+                return jsonify({
+                    "error": "Invalid permission configuration: An employee cannot have Limited and Full Access simultaneously.",
+                    "permission_required": required_permission
+                }), 403
+
+            if not is_full and required_permission not in granted:
                 return jsonify({
                     "error": f"Forbidden: JIT token scope does not include required permission '{required_permission}'.",
                     "granted_permissions": granted,

@@ -501,6 +501,37 @@ body {
 .text-high { color: #EF4444 !important; }
 .text-critical { color: #D946EF !important; }
 
+/* Additional Day Mode SOC Operative Polish */
+.light-theme .fixed.inset-0.bg-black\/70,
+.light-theme .fixed.inset-0.bg-black\/80 {
+  background-color: rgba(15, 23, 42, 0.45) !important;
+  backdrop-filter: blur(4px) !important;
+}
+
+.light-theme select option {
+  background-color: #FFFFFF !important;
+  color: #0F172A !important;
+}
+
+.light-theme input[type="checkbox"],
+.light-theme input[type="radio"] {
+  accent-color: #2563EB !important;
+}
+
+.light-theme .shadow-2xl {
+  box-shadow: 0 20px 40px -15px rgba(15, 23, 42, 0.12) !important;
+}
+
+.light-theme .border-slate-800,
+.light-theme .border-slate-700 {
+  border-color: #E2E8F0 !important;
+}
+
+.light-theme .bg-slate-900,
+.light-theme .bg-slate-800 {
+  background-color: #F8FAFC !important;
+}
+
 /* Micro-interaction error shake animation */
 @keyframes shake {
   0%, 100% { transform: translateX(0); }
