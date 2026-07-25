@@ -16,24 +16,35 @@ from flask import Blueprint, request, jsonify
 
 try:
     from backend.db_client import get_db
-    from backend.database.rbac_db import (
+    from backend.middleware.database.rbac_db import (
         ROLES_DEFINITION, get_all_audit_logs, log_audit_event, get_role_permissions
     )
-    from backend.database.auth_db import (
+    from backend.middleware.database.auth_db import (
         create_user, get_user_by_email, unlock_account, serialize_user
     )
     from backend.security.rbac_middleware import require_permission, get_current_session
     from backend.security.password_service import encrypt_password
 except ImportError:
-    from db_client import get_db
-    from database.rbac_db import (
-        ROLES_DEFINITION, get_all_audit_logs, log_audit_event, get_role_permissions
-    )
-    from database.auth_db import (
-        create_user, get_user_by_email, unlock_account, serialize_user
-    )
-    from security.rbac_middleware import require_permission, get_current_session
-    from security.password_service import encrypt_password
+    try:
+        from db_client import get_db
+        from middleware.database.rbac_db import (
+            ROLES_DEFINITION, get_all_audit_logs, log_audit_event, get_role_permissions
+        )
+        from middleware.database.auth_db import (
+            create_user, get_user_by_email, unlock_account, serialize_user
+        )
+        from security.rbac_middleware import require_permission, get_current_session
+        from security.password_service import encrypt_password
+    except ImportError:
+        from db_client import get_db
+        from database.rbac_db import (
+            ROLES_DEFINITION, get_all_audit_logs, log_audit_event, get_role_permissions
+        )
+        from database.auth_db import (
+            create_user, get_user_by_email, unlock_account, serialize_user
+        )
+        from security.rbac_middleware import require_permission, get_current_session
+        from security.password_service import encrypt_password
 
 logger = logging.getLogger("garudaai.rbac_routes")
 

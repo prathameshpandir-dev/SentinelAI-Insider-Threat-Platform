@@ -14,11 +14,15 @@ from functools import wraps
 from flask import request, jsonify, g
 
 try:
-    from backend.database.rbac_db import validate_session, log_audit_event, get_role_permissions
+    from backend.middleware.database.rbac_db import validate_session, log_audit_event, get_role_permissions
     from backend.db_client import get_db
 except ImportError:
-    from database.rbac_db import validate_session, log_audit_event, get_role_permissions
-    from db_client import get_db
+    try:
+        from middleware.database.rbac_db import validate_session, log_audit_event, get_role_permissions
+        from db_client import get_db
+    except ImportError:
+        from database.rbac_db import validate_session, log_audit_event, get_role_permissions
+        from db_client import get_db
 
 logger = logging.getLogger("garudaai.rbac_middleware")
 

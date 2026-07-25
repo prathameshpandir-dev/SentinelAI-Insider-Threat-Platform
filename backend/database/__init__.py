@@ -1,33 +1,9 @@
 """
-GarudaAI Database Layer Package
+GarudaAI Database Layer Compatibility Package
+Re-exports database operations from backend.middleware.database
 """
 
-from .auth_db import (
-    init_auth_db,
-    create_user,
-    get_user_by_email,
-    get_user_by_employee_id,
-    update_last_login,
-    increment_failed_attempts,
-    reset_failed_attempts,
-    lock_account,
-    unlock_account,
-    verify_user_password,
-    change_user_password,
-    serialize_user
-)
-
-__all__ = [
-    "init_auth_db",
-    "create_user",
-    "get_user_by_email",
-    "get_user_by_employee_id",
-    "update_last_login",
-    "increment_failed_attempts",
-    "reset_failed_attempts",
-    "lock_account",
-    "unlock_account",
-    "verify_user_password",
-    "change_user_password",
-    "serialize_user"
-]
+try:
+    from backend.middleware.database import *
+except ImportError:
+    from middleware.database import *

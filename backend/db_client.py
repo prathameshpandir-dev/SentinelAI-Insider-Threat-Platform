@@ -391,10 +391,13 @@ def get_db(mongodb_uri=None):
                             mongodb_uri = v.strip().strip('"').strip("'")
                             
     try:
-        client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=1000)
+        client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
         client.server_info()
         print(f"Database Connected: Actual MongoDB Server ({mongodb_uri})")
-        return client.get_database()
+        try:
+            return client.get_database()
+        except Exception:
+            return client.get_database("garudaai")
     except Exception:
         print("Database Connected: Fallback File-Based JSON Database (Active)")
         if _mock_db_instance is None:

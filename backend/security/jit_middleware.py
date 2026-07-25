@@ -13,11 +13,15 @@ from typing import Dict, List, Tuple
 from flask import request, jsonify, g
 
 try:
-    from backend.database.jit_db import verify_and_use_jit_token, auto_expire_tokens, ALL_JIT_PERMISSIONS
+    from backend.middleware.database.jit_db import verify_and_use_jit_token, auto_expire_tokens, ALL_JIT_PERMISSIONS
     from backend.db_client import get_db
 except ImportError:
-    from database.jit_db import verify_and_use_jit_token, auto_expire_tokens, ALL_JIT_PERMISSIONS
-    from db_client import get_db
+    try:
+        from middleware.database.jit_db import verify_and_use_jit_token, auto_expire_tokens, ALL_JIT_PERMISSIONS
+        from db_client import get_db
+    except ImportError:
+        from database.jit_db import verify_and_use_jit_token, auto_expire_tokens, ALL_JIT_PERMISSIONS
+        from db_client import get_db
 
 logger = logging.getLogger("sentinelai.jit_middleware")
 

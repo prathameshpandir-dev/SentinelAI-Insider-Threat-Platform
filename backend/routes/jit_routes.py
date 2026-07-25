@@ -10,7 +10,7 @@ from flask import Blueprint, request, jsonify
 from typing import Dict, Any
 
 try:
-    from backend.database.jit_db import (
+    from backend.middleware.database.jit_db import (
         create_jit_token,
         verify_and_use_jit_token,
         revoke_jit_token,
@@ -24,19 +24,34 @@ try:
     from backend.security.rbac_middleware import require_permission
     from backend.db_client import get_db
 except ImportError:
-    from database.jit_db import (
-        create_jit_token,
-        verify_and_use_jit_token,
-        revoke_jit_token,
-        extend_jit_token,
-        get_jit_tokens,
-        get_jit_audit_logs,
-        get_jit_dashboard_stats,
-        ALL_JIT_PERMISSIONS
-    )
-    from security.jit_middleware import is_rate_limited
-    from security.rbac_middleware import require_permission
-    from db_client import get_db
+    try:
+        from middleware.database.jit_db import (
+            create_jit_token,
+            verify_and_use_jit_token,
+            revoke_jit_token,
+            extend_jit_token,
+            get_jit_tokens,
+            get_jit_audit_logs,
+            get_jit_dashboard_stats,
+            ALL_JIT_PERMISSIONS
+        )
+        from security.jit_middleware import is_rate_limited
+        from security.rbac_middleware import require_permission
+        from db_client import get_db
+    except ImportError:
+        from database.jit_db import (
+            create_jit_token,
+            verify_and_use_jit_token,
+            revoke_jit_token,
+            extend_jit_token,
+            get_jit_tokens,
+            get_jit_audit_logs,
+            get_jit_dashboard_stats,
+            ALL_JIT_PERMISSIONS
+        )
+        from security.jit_middleware import is_rate_limited
+        from security.rbac_middleware import require_permission
+        from db_client import get_db
 
 jit_bp = Blueprint("jit", __name__, url_prefix="/api/jit")
 

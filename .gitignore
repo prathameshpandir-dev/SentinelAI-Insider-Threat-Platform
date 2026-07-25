@@ -18,9 +18,15 @@ env/
 .env.*
 !.env.example
 
-# Datasets: Ignore heavy raw datasets (>100MB / 14GB files)
-# Small processed CSVs in dataset/*.csv ARE kept and uploaded
-dataset/kaggle_raw/
+# Datasets & Heavy Files Exclusions
+dataset/
+*.csv
+*.zip
+*.7z
+*.tar
+*.gz
+*.bson
+mongodb_backup/
 
 # ML Trained Models & Serialized Binary Objects
 *.joblib

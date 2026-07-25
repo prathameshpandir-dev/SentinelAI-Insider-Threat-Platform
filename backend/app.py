@@ -1,6 +1,15 @@
 import os
 import uuid
 import sys
+
+# Ensure both project root and backend directory are in sys.path
+_project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_backend_dir = os.path.abspath(os.path.dirname(__file__))
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+if _backend_dir not in sys.path:
+    sys.path.insert(1, _backend_dir)
+
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, request, jsonify
@@ -8,6 +17,7 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from pymongo import MongoClient
+
 
 try:
     from backend.trust_score import recalculate_score, run_score_engine_all_users
